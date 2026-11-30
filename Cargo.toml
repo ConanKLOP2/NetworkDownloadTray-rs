@@ -2,6 +2,7 @@
 name = "ndt-rust-tray"
 version = "0.1.0"
 edition = "2021"
+license-file = "LICENSE"
 
 [dependencies]
 windows-sys = { version = "0.61", features = [

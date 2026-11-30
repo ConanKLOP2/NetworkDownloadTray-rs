@@ -31,3 +31,5 @@ Profile release: `opt-level = "z"`, LTO, `panic = "abort"`, `strip`. Kết quả
 Lưu ý khi đọc: CPU bị lượng tử hóa theo tick ~15,6 ms (±0,13 ms/s trên 120 s) và bản .NET còn trong giai đoạn JIT/tiering nên số CPU .NET có thể giảm khi chạy lâu hơn; chưa kiểm tra tải cao; chưa kiểm tra bằng mắt icon, menu `Exit`, `TaskbarCreated`, `DestroyWindow`/`NIM_DELETE`.
 
 `tools/measure-vs-dotnet.ps1 -RustExe <exe Rust> -DotnetExe <exe .NET>` là script đo đã dùng (bản .NET cần mutex/settings riêng nếu đã có một bản đang chạy).
+
+Giấy phép: All Rights Reserved (xem `LICENSE`), giống repo .NET.
