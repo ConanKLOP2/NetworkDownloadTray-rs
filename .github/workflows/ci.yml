@@ -22,6 +22,8 @@ jobs:
       - name: Format
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --release --locked -- -D warnings
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
       - name: Build
         run: cargo build --release --locked

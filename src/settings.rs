@@ -1,0 +1,478 @@
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Same JSON shape as the .NET `AppSettings` (PascalCase, case-sensitive on read).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub adapter_overrides: BTreeMap<String, bool>,
+    pub auto_start_with_windows: bool,
+    pub start_minimized_to_tray: bool,
+    pub show_diagnostics: bool,
+}
+
+impl Settings {
+    pub const fn new() -> Self {
+        Settings {
+            adapter_overrides: BTreeMap::new(),
+            auto_start_with_windows: false,
+            start_minimized_to_tray: false,
+            show_diagnostics: true,
+        }
+    }
+}
+
+pub struct SettingsService {
+    path: PathBuf,
+}
+
+impl SettingsService {
+    /// `%AppData%\NetworkDownloadTray\settings.json`.
+    pub fn default_path() -> PathBuf {
+        let mut p = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default());
+        p.push("NetworkDownloadTray");
+        p.push("settings.json");
+        p
+    }
+
+    pub fn new(path: PathBuf) -> Self {
+        SettingsService { path }
+    }
+
+    /// Missing, unreadable or corrupt files give defaults; a corrupt file is copied to `<name>.corrupt` first.
+    pub fn load(&self) -> Settings {
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return Settings::new();
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        match parse(text.strip_prefix('\u{feff}').unwrap_or(&text)) {
+            Some(s) => s,
+            None => {
+                let mut name = self.path.clone().into_os_string();
+                name.push(".corrupt");
+                let _ = std::fs::copy(&self.path, name);
+                Settings::new()
+            }
+        }
+    }
+
+    /// Temp file in the same directory, flushed to disk, then renamed over the target.
+    pub fn save(&self, settings: &Settings) -> io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut name = self.path.clone().into_os_string();
+        name.push(format!(
+            ".{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let tmp = Path::new(&name);
+        let result = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(tmp)?;
+            f.write_all(serialize(settings).as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(tmp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
+    }
+}
+
+fn serialize(s: &Settings) -> String {
+    let mut o = String::from("{\r\n  \"AdapterOverrides\": {");
+    for (i, (k, v)) in s.adapter_overrides.iter().enumerate() {
+        o.push_str(if i == 0 { "\r\n    " } else { ",\r\n    " });
+        quote(&mut o, k);
+        o.push_str(if *v { ": true" } else { ": false" });
+    }
+    if !s.adapter_overrides.is_empty() {
+        o.push_str("\r\n  ");
+    }
+    let b = |v: bool| if v { "true" } else { "false" };
+    o.push_str(&format!(
+        "}},\r\n  \"AutoStartWithWindows\": {},\r\n  \"StartMinimizedToTray\": {},\r\n  \"ShowDiagnostics\": {}\r\n}}",
+        b(s.auto_start_with_windows),
+        b(s.start_minimized_to_tray),
+        b(s.show_diagnostics)
+    ));
+    o
+}
+
+fn quote(o: &mut String, s: &str) {
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04X}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+}
+
+/// None = what System.Text.Json would reject (syntax error, wrong type, trailing data, depth > 64).
+fn parse(text: &str) -> Option<Settings> {
+    let mut p = Parser {
+        b: text.as_bytes(),
+        i: 0,
+        depth: 0,
+    };
+    let mut s = Settings::new();
+    p.ws();
+    if p.lit(b"null") {
+        p.end()?;
+        return Some(s);
+    }
+    p.object(|p, key| {
+        match key.as_str() {
+            "AdapterOverrides" => {
+                s.adapter_overrides.clear();
+                if !p.lit(b"null") {
+                    let map = &mut s.adapter_overrides;
+                    p.object(|p, k| {
+                        map.insert(k, p.boolean()?);
+                        Some(())
+                    })?;
+                }
+            }
+            "AutoStartWithWindows" => s.auto_start_with_windows = p.boolean()?,
+            "StartMinimizedToTray" => s.start_minimized_to_tray = p.boolean()?,
+            "ShowDiagnostics" => s.show_diagnostics = p.boolean()?,
+            _ => p.skip()?,
+        }
+        Some(())
+    })?;
+    p.end()?;
+    Some(s)
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+    depth: u32,
+}
+
+impl Parser<'_> {
+    fn ws(&mut self) {
+        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.i += 1;
+        }
+    }
+
+    fn end(&mut self) -> Option<()> {
+        self.ws();
+        (self.i == self.b.len()).then_some(())
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.ws();
+        self.b.get(self.i).copied()
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        let hit = self.peek() == Some(c);
+        self.i += hit as usize;
+        hit
+    }
+
+    fn lit(&mut self, word: &[u8]) -> bool {
+        self.ws();
+        let hit = self.b[self.i..].starts_with(word);
+        self.i += word.len() * hit as usize;
+        hit
+    }
+
+    fn boolean(&mut self) -> Option<bool> {
+        if self.lit(b"true") {
+            Some(true)
+        } else if self.lit(b"false") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn nest(&mut self) -> Option<()> {
+        self.depth += 1;
+        (self.depth <= 64).then_some(())
+    }
+
+    fn object(&mut self, mut each: impl FnMut(&mut Self, String) -> Option<()>) -> Option<()> {
+        if !self.eat(b'{') {
+            return None;
+        }
+        self.nest()?;
+        if !self.eat(b'}') {
+            loop {
+                let key = self.string()?;
+                if !self.eat(b':') {
+                    return None;
+                }
+                each(self, key)?;
+                if self.eat(b'}') {
+                    break;
+                }
+                if !self.eat(b',') {
+                    return None;
+                }
+            }
+        }
+        self.depth -= 1;
+        Some(())
+    }
+
+    fn skip(&mut self) -> Option<()> {
+        match self.peek()? {
+            b'{' => self.object(|p, _| p.skip()),
+            b'[' => {
+                self.i += 1;
+                self.nest()?;
+                if !self.eat(b']') {
+                    loop {
+                        self.skip()?;
+                        if self.eat(b']') {
+                            break;
+                        }
+                        if !self.eat(b',') {
+                            return None;
+                        }
+                    }
+                }
+                self.depth -= 1;
+                Some(())
+            }
+            b'"' => self.string().map(drop),
+            _ if self.lit(b"true") || self.lit(b"false") || self.lit(b"null") => Some(()),
+            _ => self.number(),
+        }
+    }
+
+    fn number(&mut self) -> Option<()> {
+        let digits = |p: &mut Self| {
+            let start = p.i;
+            while matches!(p.b.get(p.i), Some(b'0'..=b'9')) {
+                p.i += 1;
+            }
+            p.i - start
+        };
+        self.i += (self.b.get(self.i) == Some(&b'-')) as usize;
+        if self.b.get(self.i) == Some(&b'0') {
+            self.i += 1;
+        } else if digits(self) == 0 {
+            return None;
+        }
+        if self.b.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            if digits(self) == 0 {
+                return None;
+            }
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            self.i += matches!(self.b.get(self.i), Some(b'+' | b'-')) as usize;
+            if digits(self) == 0 {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let h = self.b.get(self.i..self.i + 4)?;
+        self.i += 4;
+        h.iter()
+            .try_fold(0u32, |a, &c| Some(a * 16 + (c as char).to_digit(16)?))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.i += 1;
+        let mut out = Vec::new();
+        loop {
+            let c = *self.b.get(self.i)?;
+            self.i += 1;
+            match c {
+                b'"' => return String::from_utf8(out).ok(),
+                0..=0x1F => return None,
+                b'\\' => {
+                    let e = *self.b.get(self.i)?;
+                    self.i += 1;
+                    let ch = match e {
+                        b'"' | b'\\' | b'/' => e as char,
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let hi = self.hex4()?;
+                            let cp = if (0xD800..0xDC00).contains(&hi)
+                                && self.b[self.i..].starts_with(b"\\u")
+                            {
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                                } else {
+                                    return None;
+                                }
+                            } else {
+                                hi
+                            };
+                            char::from_u32(cp).unwrap_or('\u{FFFD}')
+                        }
+                        _ => return None,
+                    };
+                    out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "{12345678-9ABC-DEF0-0123-456789ABCDEF}";
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ndt-rs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn sample() -> Settings {
+        let mut s = Settings::new();
+        s.adapter_overrides.insert(ID.into(), true);
+        s.adapter_overrides.insert("{x\"y\\z}".into(), false);
+        s.auto_start_with_windows = true;
+        s.show_diagnostics = false;
+        s
+    }
+
+    #[test]
+    fn defaults_match_net() {
+        let s = Settings::new();
+        assert!(s.adapter_overrides.is_empty());
+        assert!(!s.auto_start_with_windows && !s.start_minimized_to_tray && s.show_diagnostics);
+    }
+
+    #[test]
+    fn serialization_round_trips() {
+        for s in [Settings::new(), sample()] {
+            assert_eq!(parse(&serialize(&s)), Some(s));
+        }
+    }
+
+    #[test]
+    fn output_has_net_shape() {
+        assert_eq!(
+            serialize(&Settings::new()),
+            "{\r\n  \"AdapterOverrides\": {},\r\n  \"AutoStartWithWindows\": false,\r\n  \"StartMinimizedToTray\": false,\r\n  \"ShowDiagnostics\": true\r\n}"
+        );
+    }
+
+    #[test]
+    fn reads_net_written_file() {
+        let json = "\u{feff}{\r\n  \"AdapterOverrides\": {\r\n    \"{12345678-9ABC-DEF0-0123-456789ABCDEF}\": true,\r\n    \"{AAAAAAAA-0000-0000-0000-000000000001}\": false\r\n  },\r\n  \"AutoStartWithWindows\": true,\r\n  \"StartMinimizedToTray\": true,\r\n  \"ShowDiagnostics\": false\r\n}";
+        let s = parse(json.strip_prefix('\u{feff}').unwrap()).unwrap();
+        assert_eq!(s.adapter_overrides.len(), 2);
+        assert!(s.adapter_overrides[ID]);
+        assert!(s.auto_start_with_windows && s.start_minimized_to_tray && !s.show_diagnostics);
+    }
+
+    #[test]
+    fn unknown_and_missing_fields_are_tolerated() {
+        let s = parse(
+            r#"{"Future":{"a":[1,-2.5e3,{"b":null}],"c":"\u00e9\ud83d\ude00"},"AutoStartWithWindows":true,"autostartwithwindows":"ignored"}"#,
+        )
+        .unwrap();
+        assert!(s.auto_start_with_windows && s.show_diagnostics && !s.start_minimized_to_tray);
+        assert!(s.adapter_overrides.is_empty());
+        assert_eq!(parse("{}"), Some(Settings::new()));
+        assert_eq!(parse("null"), Some(Settings::new()));
+        assert_eq!(parse(r#"{"AdapterOverrides":null}"#), Some(Settings::new()));
+    }
+
+    #[test]
+    fn escapes_in_keys_decode() {
+        let s = parse(r#"{"AdapterOverrides":{"\u007Bk\u007D\n":true}}"#).unwrap();
+        assert!(s.adapter_overrides["{k}\n"]);
+    }
+
+    #[test]
+    fn invalid_json_is_rejected() {
+        for bad in [
+            "",
+            "[]",
+            "{",
+            "{\"a\":1,}",
+            "{\"AutoStartWithWindows\":1}",
+            "{\"AutoStartWithWindows\":null}",
+            "{\"AdapterOverrides\":{\"k\":\"yes\"}}",
+            "{\"AdapterOverrides\":[]}",
+            "{} x",
+            "{\"a\":01}",
+            "{\"a\":\"\\q\"}",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+        let deep = format!("{{\"a\":{}{}}}", "[".repeat(70), "]".repeat(70));
+        assert!(parse(&deep).is_none());
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let dir = temp_dir("roundtrip");
+        let svc = SettingsService::new(dir.join("sub").join("settings.json"));
+        assert_eq!(svc.load(), Settings::new());
+        svc.save(&sample()).unwrap();
+        assert_eq!(svc.load(), sample());
+        svc.save(&Settings::new()).unwrap();
+        assert_eq!(svc.load(), Settings::new());
+        let left: Vec<_> = std::fs::read_dir(dir.join("sub"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "temp file left behind: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_file_is_backed_up_and_defaults_returned() {
+        let dir = temp_dir("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let svc = SettingsService::new(path.clone());
+        assert_eq!(svc.load(), Settings::new());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json.corrupt")).unwrap(),
+            "{ not json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_path_is_under_appdata() {
+        let p = SettingsService::default_path();
+        assert!(p.ends_with(Path::new("NetworkDownloadTray").join("settings.json")));
+    }
+}
