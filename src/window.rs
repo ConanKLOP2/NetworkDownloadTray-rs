@@ -404,6 +404,16 @@ unsafe fn place(id: i32, x: i32, y: i32, w: i32, h: i32) {
     );
 }
 
+// Statics with SS_CENTER keep their old pixels after a resize unless every child is invalidated.
+unsafe fn repaint_all(hwnd: HWND) {
+    RedrawWindow(
+        hwnd,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+    );
+}
+
 unsafe fn layout() {
     let hwnd = ui().hwnd;
     let dpi = ui().dpi;
@@ -831,6 +841,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SIZE => {
             if wp != SIZE_MINIMIZED as WPARAM && !ui().hwnd.is_null() {
                 layout();
+                repaint_all(hwnd);
             }
             0
         }
@@ -856,6 +867,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             layout();
+            repaint_all(hwnd);
             0
         }
         WM_COMMAND => {
