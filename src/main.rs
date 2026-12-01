@@ -127,6 +127,7 @@ struct State {
     tip: [u16; 128],
     log: Option<String>,
     started: bool,
+    registered: bool,
 }
 
 static mut STATE: State = State {
@@ -143,6 +144,7 @@ static mut STATE: State = State {
     tip: [0; 128],
     log: None,
     started: false,
+    registered: false,
 };
 
 fn state() -> &'static mut State {
@@ -339,13 +341,17 @@ unsafe fn nid(s: &State) -> NOTIFYICONDATAW {
     n
 }
 
-unsafe fn tray_add(s: &mut State) {
+unsafe fn add_icon(s: &State, icon: HICON, tip: [u16; 128]) -> bool {
     let mut n = nid(s);
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.uCallbackMessage = WM_TRAY;
-    n.hIcon = s.icon;
-    n.szTip = s.tip;
-    Shell_NotifyIconW(NIM_ADD, &n);
+    n.hIcon = icon;
+    n.szTip = tip;
+    Shell_NotifyIconW(NIM_ADD, &n) != 0
+}
+
+unsafe fn tray_add(s: &mut State) {
+    s.registered = add_icon(s, s.icon, s.tip);
 }
 
 unsafe fn tick(s: &mut State) {
@@ -444,37 +450,55 @@ unsafe fn tick(s: &mut State) {
     write_tip(&mut tip, &text[..len], measuring, available, value);
     let text_changed = len != s.text_len || text[..len] != s.text[..len];
     let tip_changed = tip != s.tip;
-    if !text_changed && !tip_changed {
+    if !text_changed && !tip_changed && s.registered {
         return;
     }
+    // State is committed only after the shell accepted the update, so a failed
+    // NIM_MODIFY/NIM_ADD is retried on the next tick instead of being cached as shown.
     let mut n = nid(s);
-    let mut old = null_mut();
+    let mut new_icon: HICON = null_mut();
     if text_changed {
-        let icon = make_icon(s, &text[..len]);
-        if !icon.is_null() {
-            old = s.icon;
-            s.icon = icon;
-            s.text = text;
-            s.text_len = len;
+        new_icon = make_icon(s, &text[..len]);
+        if !new_icon.is_null() {
             n.uFlags |= NIF_ICON;
-            n.hIcon = icon;
+            n.hIcon = new_icon;
         }
     }
     if tip_changed {
-        s.tip = tip;
         n.uFlags |= NIF_TIP;
         n.szTip = tip;
     }
-    Shell_NotifyIconW(NIM_MODIFY, &n);
-    if !old.is_null() {
-        DestroyIcon(old);
+    let shown_icon = if new_icon.is_null() { s.icon } else { new_icon };
+    let ok = if s.registered && n.uFlags != 0 {
+        Shell_NotifyIconW(NIM_MODIFY, &n) != 0
+    } else {
+        false
+    };
+    let ok = ok || add_icon(s, shown_icon, tip);
+    s.registered = ok;
+    if !ok {
+        if !new_icon.is_null() {
+            DestroyIcon(new_icon);
+        }
+        return;
     }
+    if !new_icon.is_null() {
+        if !s.icon.is_null() {
+            DestroyIcon(s.icon);
+        }
+        s.icon = new_icon;
+        s.text = text;
+        s.text_len = len;
+    }
+    s.tip = tip;
 }
 
-unsafe fn show_menu(s: &mut State) {
+// Takes the window handle by value: no reference to STATE may live across TrackPopupMenu,
+// which re-enters wndproc (WM_ENTERMENULOOP, WM_TIMER).
+unsafe fn show_menu(hwnd: HWND) {
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
-    SetForegroundWindow(s.hwnd);
+    SetForegroundWindow(hwnd);
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, w!("Exit").as_ptr());
     let cmd = TrackPopupMenu(
@@ -483,13 +507,13 @@ unsafe fn show_menu(s: &mut State) {
         pt.x,
         pt.y,
         0,
-        s.hwnd,
+        hwnd,
         null(),
     );
-    PostMessageW(s.hwnd, WM_NULL, 0, 0);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
     if cmd == 1 {
-        DestroyWindow(s.hwnd);
+        DestroyWindow(hwnd);
     }
 }
 
@@ -507,7 +531,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TRAY => {
             let m = (lp & 0xFFFF) as u32;
             if m == WM_RBUTTONUP || m == WM_CONTEXTMENU {
-                show_menu(s);
+                show_menu(s.hwnd);
             }
             0
         }
