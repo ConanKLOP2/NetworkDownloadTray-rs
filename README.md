@@ -46,7 +46,9 @@ Windows 11, 1 adapter được tính, mạng gần như rảnh. Đo song song 14
 | CPU (cửa sổ 120 s) | 0,65 ms/s | 4,04 ms/s |
 | Phân phối | 1 file ~140 KB | cần .NET Desktop Runtime (hoặc self-contained ~130–150 MB) |
 
-Lưu ý: CPU bị lượng tử hóa theo tick ~15,6 ms (±0,13 ms/s trên 120 s); bản .NET còn trong giai đoạn JIT/tiering; chưa kiểm tra tải cao. Bản đầy đủ (cửa sổ, settings, đường nhanh) lớn hơn prototype, số đo ở trên chưa phản ánh.
+Lưu ý: CPU bị lượng tử hóa theo tick ~15,6 ms (±0,13 ms/s trên 120 s); bản .NET còn trong giai đoạn JIT/tiering; chưa kiểm tra tải cao.
+
+Bản đầy đủ hiện tại (cửa sổ, settings, đường nhanh; 2026-12-02, khởi động thu nhỏ, 2 lần đo 140 s, cửa sổ chưa từng mở): working set ~11 MB, private bytes ~2 MB, 5–6 thread, 174–180 handle, CPU 0,13–0,26 ms/s, file ~228 KB. Lần đo này không so lại với .NET được (có một bản .NET khác đang giữ mutex nên bản .NET đo không chạy đúng), nên cột .NET ở trên vẫn là số cũ.
 
 `tools/measure-vs-dotnet.ps1 -RustExe <exe Rust> -DotnetExe <exe .NET>` là script đo đã dùng (bản .NET cần mutex/settings riêng nếu đã có một bản đang chạy).
 
