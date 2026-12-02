@@ -498,7 +498,7 @@ unsafe fn selected_id() -> Option<String> {
     );
     let u = ui();
     let e = u.view.get(usize::try_from(i).ok()?)?;
-    Some(u.entries[*e as usize].id.clone())
+    Some(u.entries.get(*e as usize)?.id.clone())
 }
 
 unsafe fn select_row(list: HWND, i: Option<usize>) {
@@ -518,11 +518,15 @@ unsafe fn select_row(list: HWND, i: Option<usize>) {
 
 /// Rebuilds the visible rows from `entries`, keeping the selected adapter selected.
 unsafe fn apply_view() {
+    apply_view_keeping(selected_id());
+}
+
+/// `sel` must be captured before `entries` is replaced: the old view indexes the old snapshot.
+unsafe fn apply_view_keeping(sel: Option<String>) {
     if ui().hwnd.is_null() {
         return;
     }
     let list = item(ID_LIST);
-    let sel = selected_id();
     let (n, pos, count, adapter) = {
         let u = ui();
         build_view(&u.entries, u.filter, u.sort, &mut u.view);
@@ -550,9 +554,10 @@ unsafe fn refresh_list() {
     if ui().hwnd.is_null() {
         return;
     }
+    let sel = selected_id();
     collect_entries();
     ui().ticks = 0;
-    apply_view();
+    apply_view_keeping(sel);
 }
 
 unsafe fn update_speed() {
@@ -607,6 +612,13 @@ pub unsafe fn on_tick() {
 
 /// Saves `ns`; on failure tells the user and leaves the in-memory settings untouched.
 unsafe fn save(ns: &Settings) -> bool {
+    if crate::settings::LOAD_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+        msgbox(
+            "The existing settings file could not be read at startup, so changes are not saved to avoid overwriting it. Close other programs using it and restart the app.",
+            "Could not save settings",
+        );
+        return false;
+    }
     match SettingsService::new(SettingsService::default_path()).save(ns) {
         Ok(()) => true,
         Err(e) => {
@@ -634,11 +646,11 @@ unsafe fn set_override(mode: Mode) {
 unsafe fn on_flag_changed(id: i32) {
     let on = checked(id);
     let mut ns = state().settings.clone();
-    let mut startup_before = None;
+    let mut startup_before: Option<Option<String>> = None;
     match id {
         ID_AUTO => {
             let mut startup = WindowsStartup::system();
-            startup_before = Some(startup.is_enabled());
+            startup_before = Some(startup.registered_command());
             if let Err(e) = startup.set_enabled(on) {
                 msgbox(&e.to_string(), "Could not change Windows startup");
                 set_check(ID_AUTO, ns.auto_start_with_windows);
@@ -663,7 +675,9 @@ unsafe fn on_flag_changed(id: i32) {
         };
         set_check(id, prev);
         if let Some(before) = startup_before {
-            let _ = WindowsStartup::system().set_enabled(before);
+            if let Err(e) = WindowsStartup::system().restore(before) {
+                msgbox(&e.to_string(), "Could not restore Windows startup");
+            }
         }
     }
     update_startup_path();

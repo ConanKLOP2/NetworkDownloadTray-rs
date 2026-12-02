@@ -22,6 +22,37 @@ impl Settings {
     }
 }
 
+/// Set when an existing settings file could not be read at startup: the in-memory defaults must never overwrite it.
+pub static LOAD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Like .NET `File.ReadAllText`: honors UTF-8 / UTF-16 BOMs, otherwise UTF-8.
+fn decode(bytes: &[u8]) -> Option<String> {
+    let utf16 = |b: &[u8], le: bool| {
+        if !b.len().is_multiple_of(2) {
+            return None;
+        }
+        let units: Vec<u16> = b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+        _ => String::from_utf8(bytes.to_vec()).ok(),
+    }
+}
+
 pub struct SettingsService {
     path: PathBuf,
 }
@@ -41,11 +72,16 @@ impl SettingsService {
 
     /// Missing, unreadable or corrupt files give defaults; a corrupt file is copied to `<name>.corrupt` first.
     pub fn load(&self) -> Settings {
-        let Ok(bytes) = std::fs::read(&self.path) else {
-            return Settings::new();
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    LOAD_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Settings::new();
+            }
         };
-        let text = String::from_utf8_lossy(&bytes);
-        match parse(text.strip_prefix('\u{feff}').unwrap_or(&text)) {
+        match decode(&bytes).as_deref().and_then(parse) {
             Some(s) => s,
             None => {
                 let mut name = self.path.clone().into_os_string();
@@ -468,6 +504,21 @@ mod tests {
             "{ not json"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf16_bom_files_load_like_dotnet() {
+        let json = r#"{"AdapterOverrides":{"{AAAAAAAA-0000-0000-0000-000000000001}":true},"ShowDiagnostics":false}"#;
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(json.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(json.encode_utf16().flat_map(u16::to_be_bytes));
+        for bytes in [le, be] {
+            let s = parse(&decode(&bytes).unwrap()).unwrap();
+            assert!(!s.show_diagnostics);
+            assert_eq!(s.adapter_overrides.len(), 1);
+        }
+        assert!(decode(&[0xFF, 0xFE, 0x41]).is_none());
     }
 
     #[test]

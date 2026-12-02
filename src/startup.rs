@@ -129,6 +129,11 @@ impl<S: StartupStore> WindowsStartup<S> {
             .is_some_and(|c| !c.trim().is_empty())
     }
 
+    /// Puts back the exact registry command captured earlier (or removes the value).
+    pub fn restore(&mut self, command: Option<String>) -> io::Result<()> {
+        self.store.write(command.as_deref())
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) -> io::Result<()> {
         if !enabled {
             return self.store.write(None);
@@ -177,6 +182,19 @@ mod tests {
 
     fn svc(fake: &Fake, exe: Option<&str>) -> WindowsStartup<Fake> {
         WindowsStartup::with(fake.clone(), exe.map(PathBuf::from), |_| true)
+    }
+
+    #[test]
+    fn restore_puts_back_the_exact_previous_command() {
+        let fake = Fake::default();
+        let dotnet = String::from("\"C:/old/NetworkDownloadTray.exe\"");
+        *fake.0.borrow_mut() = Some(dotnet.clone());
+        let mut s = svc(&fake, Some("C:/rust/ndt-rust-tray.exe"));
+        s.set_enabled(false).unwrap();
+        s.restore(Some(dotnet.clone())).unwrap();
+        assert_eq!(fake.read(), Some(dotnet));
+        s.restore(None).unwrap();
+        assert_eq!(fake.read(), None);
     }
 
     #[test]
