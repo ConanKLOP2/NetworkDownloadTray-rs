@@ -188,7 +188,7 @@ pub fn write_tip(tip: &mut [u16; 128], measuring: bool, available: bool, value: 
     } else if measuring {
         put(b"measuring...", &mut n);
     } else {
-        let mut d = [0u8; 5];
+        let mut d = [0u8; 10];
         let mut v = value;
         let mut k = 0;
         loop {
@@ -290,6 +290,10 @@ mod tests {
         assert_eq!(tip_string(&tip), "Download: measuring...");
         write_tip(&mut tip, false, true, 9999);
         assert_eq!(tip_string(&tip), "Download: 9999 Mbps");
+        write_tip(&mut tip, false, true, 12_000);
+        assert_eq!(tip_string(&tip), "Download: 12000 Mbps");
+        write_tip(&mut tip, false, true, u32::MAX);
+        assert_eq!(tip_string(&tip), "Download: 4294967295 Mbps");
         write_tip(&mut tip, false, true, 0);
         assert_eq!(tip_string(&tip), "Download: 0 Mbps");
     }

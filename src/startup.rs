@@ -6,7 +6,8 @@ use windows_sys::Win32::System::Registry::*;
 
 /// The HKCU Run value, behind a trait so tests use a fake.
 pub trait StartupStore {
-    fn read(&self) -> Option<String>;
+    /// `Ok(None)` means the value is absent; access/query failures are `Err`.
+    fn read(&self) -> io::Result<Option<String>>;
     fn write(&mut self, command: Option<&str>) -> io::Result<()>;
 }
 
@@ -29,13 +30,13 @@ fn check(code: u32) -> io::Result<()> {
 }
 
 impl StartupStore for RegistryStartupStore {
-    fn read(&self) -> Option<String> {
+    fn read(&self) -> io::Result<Option<String>> {
         unsafe {
             let mut key: HKEY = null_mut();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, run_key(), 0, KEY_QUERY_VALUE, &mut key)
-                != ERROR_SUCCESS
-            {
-                return None;
+            match RegOpenKeyExW(HKEY_CURRENT_USER, run_key(), 0, KEY_QUERY_VALUE, &mut key) {
+                ERROR_SUCCESS => {}
+                ERROR_FILE_NOT_FOUND => return Ok(None),
+                rc => return Err(io::Error::from_raw_os_error(rc as i32)),
             }
             let mut typ = 0;
             let mut len = 0u32;
@@ -54,12 +55,16 @@ impl StartupStore for RegistryStartupStore {
                 );
             }
             RegCloseKey(key);
-            if rc != ERROR_SUCCESS || (typ != REG_SZ && typ != REG_EXPAND_SZ) {
-                return None;
+            if rc == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            check(rc)?;
+            if typ != REG_SZ && typ != REG_EXPAND_SZ {
+                return Ok(None);
             }
             buf.truncate(len as usize / 2);
             let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(String::from_utf16_lossy(&buf[..end]))
+            Ok(Some(String::from_utf16_lossy(&buf[..end])))
         }
     }
 
@@ -120,13 +125,14 @@ impl<S: StartupStore> WindowsStartup<S> {
         WindowsStartup { store, exe, exists }
     }
 
-    pub fn registered_command(&self) -> Option<String> {
+    pub fn registered_command(&self) -> io::Result<Option<String>> {
         self.store.read()
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.registered_command()
-            .is_some_and(|c| !c.trim().is_empty())
+    pub fn is_enabled(&self) -> io::Result<bool> {
+        Ok(self
+            .registered_command()?
+            .is_some_and(|c| !c.trim().is_empty()))
     }
 
     /// Puts back the exact registry command captured earlier (or removes the value).
@@ -171,8 +177,8 @@ mod tests {
     struct Fake(Rc<RefCell<Option<String>>>);
 
     impl StartupStore for Fake {
-        fn read(&self) -> Option<String> {
-            self.0.borrow().clone()
+        fn read(&self) -> io::Result<Option<String>> {
+            Ok(self.0.borrow().clone())
         }
         fn write(&mut self, c: Option<&str>) -> io::Result<()> {
             *self.0.borrow_mut() = c.map(str::to_string);
@@ -192,31 +198,31 @@ mod tests {
         let mut s = svc(&fake, Some("C:/rust/ndt-rust-tray.exe"));
         s.set_enabled(false).unwrap();
         s.restore(Some(dotnet.clone())).unwrap();
-        assert_eq!(fake.read(), Some(dotnet));
+        assert_eq!(fake.read().unwrap(), Some(dotnet));
         s.restore(None).unwrap();
-        assert_eq!(fake.read(), None);
+        assert_eq!(fake.read().unwrap(), None);
     }
 
     #[test]
     fn enable_writes_quoted_exe_path_and_disable_clears_it() {
         let fake = Fake::default();
         let mut s = svc(&fake, Some(r"C:\Program Files\NDT\NetworkDownloadTray.exe"));
-        assert!(!s.is_enabled());
+        assert!(!s.is_enabled().unwrap());
         s.set_enabled(true).unwrap();
-        assert!(s.is_enabled());
+        assert!(s.is_enabled().unwrap());
         assert_eq!(
-            fake.read().as_deref(),
+            fake.read().unwrap().as_deref(),
             Some(r#""C:\Program Files\NDT\NetworkDownloadTray.exe""#)
         );
         s.set_enabled(false).unwrap();
-        assert!(!s.is_enabled() && fake.read().is_none());
+        assert!(!s.is_enabled().unwrap() && fake.read().unwrap().is_none());
         s.set_enabled(false).unwrap();
     }
 
     #[test]
     fn blank_registered_command_is_not_enabled() {
         let fake = Fake(Rc::new(RefCell::new(Some("  ".into()))));
-        assert!(!svc(&fake, None).is_enabled());
+        assert!(!svc(&fake, None).is_enabled().unwrap());
     }
 
     #[test]
@@ -236,7 +242,25 @@ mod tests {
             |_| false,
         );
         assert!(missing.set_enabled(true).is_err());
-        assert!(fake.read().is_none());
+        assert!(fake.read().unwrap().is_none());
+    }
+
+    struct Denied;
+
+    impl StartupStore for Denied {
+        fn read(&self) -> io::Result<Option<String>> {
+            Err(io::Error::from_raw_os_error(5))
+        }
+        fn write(&mut self, _: Option<&str>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_failure_is_an_error_not_absence() {
+        let s = WindowsStartup::with(Denied, None, |_| true);
+        assert!(s.registered_command().is_err());
+        assert!(s.is_enabled().is_err());
     }
 
     #[test]

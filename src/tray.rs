@@ -34,6 +34,9 @@ pub struct State {
     pub disconnected: bool,
     pub icon_px: i32,
     pub icon_stale: bool,
+    committing: bool,
+    deferred: Option<([u8; 4], usize, [u16; 128])>,
+    resize_pending: bool,
 }
 
 impl State {
@@ -59,6 +62,9 @@ impl State {
             disconnected: false,
             icon_px: 0,
             icon_stale: false,
+            committing: false,
+            deferred: None,
+            resize_pending: false,
         }
     }
 
@@ -229,6 +235,10 @@ pub unsafe fn tick(sp: *mut State) {
 
 /// Rebuilds the icon when the taskbar icon size changed (display, DPI or settings change).
 pub unsafe fn refresh_icon_size(sp: *mut State) {
+    if (*sp).committing {
+        (*sp).resize_pending = true;
+        return;
+    }
     let (hwnd, started, text_len, px) = {
         let s = &*sp;
         (s.hwnd, s.started, s.text_len, s.icon_px)
@@ -251,6 +261,31 @@ unsafe fn commit(sp: *mut State, text: [u8; 4], len: usize, tip: [u16; 128]) {
 // State is committed only after the shell accepted the update, so a failed update is retried on
 // the next tick instead of being cached as shown. No reference into `*sp` lives across a shell call.
 unsafe fn commit_with(
+    sp: *mut State,
+    sh: &impl Shell,
+    text: [u8; 4],
+    len: usize,
+    tip: [u16; 128],
+    build_icon: unsafe fn(HWND, &[u8]) -> HICON,
+) {
+    // A shell call can re-enter via sent messages; a nested commit is replayed after the outer one so the
+    // shell and the cache always end on the same (latest) icon.
+    if (*sp).committing {
+        (*sp).deferred = Some((text, len, tip));
+        return;
+    }
+    (*sp).committing = true;
+    commit_once(sp, sh, text, len, tip, build_icon);
+    (*sp).committing = false;
+    if let Some((t, l, p)) = (*sp).deferred.take() {
+        (*sp).resize_pending = false;
+        commit_with(sp, sh, t, l, p, build_icon);
+    } else if std::mem::take(&mut (*sp).resize_pending) {
+        refresh_icon_size(sp);
+    }
+}
+
+unsafe fn commit_once(
     sp: *mut State,
     sh: &impl Shell,
     text: [u8; 4],
@@ -437,6 +472,42 @@ mod tests {
         let mut tip = [0u16; 128];
         tip[0] = text[0] as u16;
         unsafe { commit_with(s, sh, t, text.len(), tip, mk) };
+    }
+
+    struct ReentrantShell {
+        sp: *mut State,
+        fired: Cell<bool>,
+    }
+
+    impl Shell for ReentrantShell {
+        fn add(&self, _: &NOTIFYICONDATAW) -> bool {
+            true
+        }
+
+        fn modify(&self, _: &NOTIFYICONDATAW) -> bool {
+            if !self.fired.replace(true) {
+                let mut t = [0u8; 4];
+                t[0] = b'9';
+                unsafe { commit_with(self.sp, self, t, 1, [0; 128], fake_icon) };
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn a_nested_commit_is_replayed_after_the_outer_one() {
+        let mut s = State::new();
+        let sh = ReentrantShell {
+            sp: &mut s,
+            fired: Cell::new(false),
+        };
+        let mut t = [0u8; 4];
+        t[0] = b'1';
+        unsafe {
+            commit_with(sh.sp, &sh, t, 1, [0; 128], fake_icon);
+        }
+        assert_eq!(s.text[0], b'9', "latest commit wins in the cache");
+        assert!(!s.committing && s.deferred.is_none());
     }
 
     #[test]

@@ -583,12 +583,12 @@ unsafe fn update_tray_status() {
 }
 
 unsafe fn update_startup_path() {
-    let cmd = WindowsStartup::system().registered_command();
-    set_text(
-        ID_PATH,
-        cmd.as_deref()
-            .unwrap_or("Not registered for Windows sign-in"),
-    );
+    let text = match WindowsStartup::system().registered_command() {
+        Ok(Some(c)) => c,
+        Ok(None) => "Not registered for Windows sign-in".to_string(),
+        Err(e) => format!("Could not read Windows startup: {e}"),
+    };
+    set_text(ID_PATH, &text);
 }
 
 /// Called after every sampling tick. Does nothing (and allocates nothing) while the window is hidden.
@@ -650,14 +650,22 @@ unsafe fn on_flag_changed(id: i32) {
     match id {
         ID_AUTO => {
             let mut startup = WindowsStartup::system();
-            startup_before = Some(startup.registered_command());
+            match startup.registered_command() {
+                Ok(c) => startup_before = Some(c),
+                Err(e) => {
+                    msgbox(&e.to_string(), "Could not read Windows startup");
+                    set_check(ID_AUTO, ns.auto_start_with_windows);
+                    update_startup_path();
+                    return;
+                }
+            }
             if let Err(e) = startup.set_enabled(on) {
                 msgbox(&e.to_string(), "Could not change Windows startup");
                 set_check(ID_AUTO, ns.auto_start_with_windows);
                 update_startup_path();
                 return;
             }
-            ns.auto_start_with_windows = startup.is_enabled();
+            ns.auto_start_with_windows = startup.is_enabled().unwrap_or(on);
         }
         ID_MIN => ns.start_minimized_to_tray = on,
         _ => ns.show_diagnostics = on,
@@ -862,10 +870,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let dpi = ui().dpi;
             let mm = &mut *(lp as *mut MINMAXINFO);
-            mm.ptMinTrackSize = POINT {
-                x: 800 * dpi / 96,
-                y: 650 * dpi / 96,
-            };
+            let (mut x, mut y) = (800 * dpi / 96, 650 * dpi / 96);
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+                x = x.min(mi.rcWork.right - mi.rcWork.left);
+                y = y.min(mi.rcWork.bottom - mi.rcWork.top);
+            }
+            mm.ptMinTrackSize = POINT { x, y };
             0
         }
         WM_DPICHANGED => {

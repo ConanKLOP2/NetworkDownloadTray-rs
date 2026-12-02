@@ -26,9 +26,9 @@ impl Reading {
         self.available() && !self.comparable
     }
 
-    /// Rounded Mbps, clamped at 9999.
+    /// Rounded Mbps (full value; only the icon text clamps at 9999).
     pub fn value(&self) -> u32 {
-        (self.speed.min(9999.0) + 0.5) as u32
+        (self.speed + 0.5) as u32
     }
 }
 
@@ -180,15 +180,20 @@ mod tests {
     }
 
     #[test]
-    fn value_clamps_at_9999() {
+    fn value_is_not_clamped() {
         let r = Reading {
             included: 1,
             comparable: true,
             speed: 123_456.0,
         };
-        assert_eq!(r.value(), 9999);
+        assert_eq!(r.value(), 123_456);
         let r = Reading { speed: 9999.4, ..r };
         assert_eq!(r.value(), 9999);
+        let r = Reading {
+            speed: 12_000.0,
+            ..r
+        };
+        assert_eq!(r.value(), 12_000);
         let r = Reading { speed: 0.49, ..r };
         assert_eq!(r.value(), 0);
         let r = Reading { speed: 0.5, ..r };
