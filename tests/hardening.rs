@@ -56,8 +56,10 @@ fn imports_cannot_be_planted_and_need_no_redistributable() {
     let (imports, delayed) = (pe.dlls(1, 20, 12), pe.dlls(13, 32, 4));
     assert!(imports.contains(&"iphlpapi.dll".into()), "{imports:?}");
     // wtsapi32 pulls SspiCli from the application directory when it is a static import.
-    assert!(!imports.contains(&"wtsapi32.dll".into()), "{imports:?}");
-    assert!(delayed.contains(&"wtsapi32.dll".into()), "{delayed:?}");
+    for dll in ["wtsapi32.dll", "dwmapi.dll", "uxtheme.dll"] {
+        assert!(!imports.contains(&dll.into()), "{imports:?}");
+        assert!(delayed.contains(&dll.into()), "{delayed:?}");
+    }
     assert!(
         !imports
             .iter()

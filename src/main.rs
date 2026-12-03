@@ -58,13 +58,20 @@ macro_rules! w {
 mod adapters;
 #[cfg(test)]
 mod alloc_count;
+mod applog;
+mod dark;
+mod layout;
 mod model;
 mod provider;
 mod render;
 #[allow(dead_code)] // setters and the registry store are consumed by the settings window
 mod settings;
+#[cfg(test)]
+mod sha256;
+mod skin;
 #[allow(dead_code)] // consumed by the settings window
 mod startup;
+mod theme;
 mod tracker;
 mod tray;
 mod window;
@@ -75,8 +82,10 @@ static ALLOC: alloc_count::Counting = alloc_count::Counting;
 
 use core::mem::{size_of, zeroed};
 use core::ptr::{null, null_mut};
-use render::{make_icon, write_tip};
-use tray::{nid, refresh_icon_size, tick, tray_add, State, WM_TRAY};
+use render::{make_icon, write_tip, Source};
+use tray::{
+    nid, refresh_icon, refresh_theme, tick, tray_add, tray_event, State, TrayEvent, WM_TRAY,
+};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -107,10 +116,16 @@ fn state() -> &'static mut State {
 
 // Takes the window handle by value: no reference to STATE may live across TrackPopupMenu,
 // which re-enters wndproc (WM_ENTERMENULOOP, WM_TIMER).
-unsafe fn show_menu(hwnd: HWND) {
+unsafe fn show_menu(hwnd: HWND, anchor: Option<(i32, i32)>) {
     let mut pt: POINT = zeroed();
-    GetCursorPos(&mut pt);
+    match anchor {
+        Some((x, y)) => pt = POINT { x, y },
+        None => {
+            GetCursorPos(&mut pt);
+        }
+    }
     SetForegroundWindow(hwnd);
+    dark::prepare_menus(theme::window_dark());
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, w!("Open").as_ptr());
     AppendMenuW(menu, MF_STRING, 2, w!("Exit").as_ptr());
@@ -126,6 +141,11 @@ unsafe fn show_menu(hwnd: HWND) {
     );
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    // Dismissed with Esc (a click elsewhere moves the foreground): give the keyboard back to the tray.
+    if cmd == 0 && GetForegroundWindow() == hwnd {
+        let n = nid(state());
+        Shell_NotifyIconW(NIM_SETFOCUS, &n);
+    }
     match cmd {
         1 => window::show(),
         2 => {
@@ -151,7 +171,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         (s.started, s.taskbar_created, s.show_msg)
     };
     if started && msg == taskbar_created {
+        state().light = theme::system_uses_light();
         tray_add(state());
+        refresh_icon(state());
         return 0;
     }
     if started && msg == show_msg {
@@ -189,16 +211,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             1
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
-            refresh_icon_size(state());
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            refresh_icon(state());
+            0
+        }
+        // Broadcast to top-level windows (this hidden one is) when the theme or a setting changes.
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            refresh_theme(state());
             0
         }
         WM_TRAY => {
-            let m = (lp & 0xFFFF) as u32;
-            if m == WM_RBUTTONUP || m == WM_CONTEXTMENU {
-                show_menu(hwnd);
-            } else if m == WM_LBUTTONDBLCLK {
-                window::show();
+            match tray_event(wp, lp) {
+                TrayEvent::Menu(anchor) => show_menu(hwnd, anchor),
+                TrayEvent::Open => window::show(),
+                TrayEvent::Ignore => {}
             }
             0
         }
@@ -306,18 +332,28 @@ fn main() {
             null(),
         );
         if (*sp).hwnd.is_null() {
+            applog::error("Create tray window", std::io::Error::last_os_error());
             return;
         }
         (*sp).text = *b"...\0";
         (*sp).text_len = 3;
-        write_tip(&mut (*sp).tip, true, true, 0);
-        (*sp).icon = make_icon((*sp).hwnd, b"...");
+        write_tip(&mut (*sp).tip, true, true, 0, Source::Unknown);
+        (*sp).light = theme::system_uses_light();
+        (*sp).icon_light = (*sp).light;
         (*sp).icon_px = render::icon_size((*sp).hwnd);
+        (*sp).icon = make_icon((*sp).icon_px, b"...", (*sp).light);
+        (*sp).icon_stale = (*sp).icon.is_null();
         (*sp).started = true;
         tray_add(sp);
-        WTSRegisterSessionNotification((*sp).hwnd, 0);
+        if WTSRegisterSessionNotification((*sp).hwnd, 0) == 0 {
+            applog::error(
+                "Register session notifications",
+                std::io::Error::last_os_error(),
+            );
+        }
         adapters::watch_changes();
-        SetTimer((*sp).hwnd, TIMER_ID, 1000, None);
+        // Sample before the window can show, so it never paints a state that was never measured.
+        sample_now((*sp).hwnd);
         let start_hidden = (*sp).settings.start_minimized_to_tray;
         if !start_hidden {
             window::show();

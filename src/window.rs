@@ -2,10 +2,13 @@
 //! process holds none of its memory. Rule: no reference into `STATE`/`UI` lives across a call that can
 //! re-enter a window procedure (CreateWindow, SendMessage, TrackPopupMenu, MessageBox, ShowWindow...).
 use crate::adapters::{decide, for_each_row, Mode};
+use crate::applog;
+use crate::layout::{fit_columns, initial_rect, logical, plan, Area, COLS, COLUMN_ORDER};
 use crate::model::*;
 use crate::settings::{Settings, SettingsService};
-use crate::startup::WindowsStartup;
-use crate::state;
+use crate::skin;
+use crate::startup::{Registration, WindowsStartup};
+use crate::{dark, state, theme};
 use core::ffi::c_void;
 use core::mem::{size_of, zeroed};
 use core::ptr::{null, null_mut};
@@ -16,6 +19,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetFocus, GetKeyState, SetFocus, VK_ADD, VK_CONTROL,
+};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const ID_TITLE: i32 = 100;
@@ -37,8 +44,15 @@ const ID_PATH: i32 = 115;
 const ID_TRAY: i32 = 116;
 const ID_TOTRAY: i32 = 117;
 const ID_EXIT: i32 = 118;
+// Zero-sized statics placed before a control in creation order: its accessible name and Alt mnemonic.
+const ID_FILTER_LABEL: i32 = 119;
+const ID_LIST_LABEL: i32 = 120;
 const FIRST_ID: i32 = ID_TITLE;
-const LAST_ID: i32 = ID_EXIT;
+const LAST_ID: i32 = ID_LIST_LABEL;
+// Posted once a header drag or divider double-click has changed a column (wp: column).
+const WM_COLUMN_SIZED: u32 = WM_APP + 2;
+// Posted after a DPI change, once the list view has done its own rescaling.
+const WM_REFIT: u32 = WM_APP + 3;
 const CMD_INCLUDE: usize = 201;
 const CMD_EXCLUDE: usize = 202;
 const CMD_AUTOMATIC: usize = 203;
@@ -62,11 +76,27 @@ struct Ui {
     sort: Option<Sort>,
     ticks: u32,
     menu_open: bool,
-    shown: Option<(bool, bool, u32)>,
+    /// Speed, included count and read result on screen, with the adapter description.
+    shown: Option<((bool, bool, u32), usize, bool)>,
+    shown_desc: Vec<u16>,
+    seen_included: usize,
+    badge: Badge,
+    dark: bool,
+    /// Speed panel, checkbox panel and list rectangle, painted behind the controls when dark.
+    panels: [Area; 3],
+    focus: HWND,
+    /// Tray registration the status line was last written for.
+    tray_shown: bool,
 }
 
 impl Ui {
     const fn new() -> Ui {
+        const EMPTY: Area = Area {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
         Ui {
             hwnd: null_mut(),
             dpi: 96,
@@ -80,15 +110,40 @@ impl Ui {
             ticks: 0,
             menu_open: false,
             shown: None,
+            shown_desc: Vec::new(),
+            seen_included: 0,
+            badge: Badge::Live,
+            dark: false,
+            panels: [EMPTY; 3],
+            focus: null_mut(),
+            tray_shown: false,
         }
     }
 }
 
+/// What the user chose in the window. It outlives the window, which is destroyed when hidden.
+struct Session {
+    filter: Filter,
+    sort: Option<Sort>,
+    /// Logical widths of the columns the user resized.
+    widths: [Option<i32>; COLS],
+}
+
 static mut UI: Ui = Ui::new();
+static mut SESSION: Session = Session {
+    filter: Filter::All,
+    sort: None,
+    widths: [None; COLS],
+};
 
 fn ui() -> &'static mut Ui {
     // UI thread only; callers use the result within one statement.
     unsafe { &mut *std::ptr::addr_of_mut!(UI) }
+}
+
+fn session() -> &'static mut Session {
+    // Same rule as `ui`.
+    unsafe { &mut *std::ptr::addr_of_mut!(SESSION) }
 }
 
 unsafe fn item(id: i32) -> HWND {
@@ -99,16 +154,31 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Leaves an unchanged control alone, so screen readers hear no name change.
 unsafe fn set_text(id: i32, s: &str) {
-    SetWindowTextW(item(id), wide(s).as_ptr());
+    let control = item(id);
+    let new = wide(s);
+    if GetWindowTextLengthW(control) as usize == new.len() - 1 {
+        let mut old = vec![0u16; new.len()];
+        GetWindowTextW(control, old.as_mut_ptr(), old.len() as i32);
+        if old == new {
+            return;
+        }
+    }
+    SetWindowTextW(control, new.as_ptr());
 }
 
 unsafe fn msgbox(text: &str, caption: &str) {
-    MessageBoxW(
-        ui().hwnd,
-        wide(text).as_ptr(),
-        wide(caption).as_ptr(),
+    let (owner, is_dark) = {
+        let u = ui();
+        (u.hwnd, u.dark)
+    };
+    dark::message_box(
+        owner,
+        &wide(text),
+        &wide(caption),
         MB_OK | MB_ICONWARNING,
+        is_dark,
     );
 }
 
@@ -131,8 +201,13 @@ pub unsafe fn show() {
         },
     );
     SetForegroundWindow(h);
+    let focus = GetFocus();
+    if focus.is_null() || IsChild(h, focus) == 0 {
+        restore_focus();
+    }
     ui().shown = None;
     update_speed();
+    ui().seen_included = state().included;
     refresh_list();
     update_tray_status();
 }
@@ -144,7 +219,7 @@ pub unsafe fn destroy() {
     }
 }
 
-/// Lets Tab/Esc work between the child controls. Returns true when the message was consumed.
+/// Lets Tab, Esc and the Alt mnemonics work between the child controls. Returns true when the message was consumed.
 pub unsafe fn dialog_message(msg: &MSG) -> bool {
     let h = ui().hwnd;
     !h.is_null() && IsDialogMessageW(h, msg) != 0
@@ -166,23 +241,50 @@ unsafe fn create() {
     wc.hbrBackground = (COLOR_BTNFACE + 1) as usize as HBRUSH;
     wc.lpszClassName = w!("NdtRustMainWnd").as_ptr();
     RegisterClassExW(&wc);
-    let dpi = GetDpiForSystem() as i32;
-    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    let w = (1100 * dpi / 96).min(sw);
-    let h = (760 * dpi / 96).min(sh);
-    CreateWindowExW(
+    let hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
         w!("Network Download Tray").as_ptr(),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        (sw - w) / 2,
-        (sh - h) / 2,
-        w,
-        h,
+        0,
+        0,
+        0,
+        0,
         null_mut(),
         null_mut(),
         hinst,
         null(),
+    );
+    if !hwnd.is_null() {
+        fit_to_work_area(hwnd);
+    }
+}
+
+/// Default size at the window's own DPI, inside the work area of its monitor (not under the taskbar).
+unsafe fn fit_to_work_area(hwnd: HWND) {
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mut mi) == 0 {
+        return;
+    }
+    let work = mi.rcWork;
+    let r = initial_rect(
+        Area {
+            x: work.left,
+            y: work.top,
+            w: work.right - work.left,
+            h: work.bottom - work.top,
+        },
+        GetDpiForWindow(hwnd) as i32,
+    );
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        SWP_NOZORDER | SWP_NOACTIVATE,
     );
 }
 
@@ -244,24 +346,42 @@ unsafe fn create_controls(hwnd: HWND) {
         left | SS_CENTERIMAGE,
         0,
     );
+    ctl(
+        hwnd,
+        ID_FILTER_LABEL,
+        st,
+        w!("&Filter"),
+        left & !SS_NOPREFIX,
+        0,
+    );
     let combo = ctl(
         hwnd,
         ID_FILTER,
         w!("COMBOBOX"),
         w!(""),
-        (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | tab,
+        (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32 | WS_VSCROLL | tab,
         0,
     );
+    SetWindowSubclass(combo, Some(combo_proc), 2, 0);
     let items: [&[u16]; 3] = [w!("All adapters"), w!("Included"), w!("Excluded")];
     for t in items {
         SendMessageW(combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
     }
-    SendMessageW(combo, CB_SETCURSEL, 0, 0);
+    let (filter, sort) = {
+        let s = session();
+        (s.filter, s.sort)
+    };
+    {
+        let u = ui();
+        u.filter = filter;
+        u.sort = sort;
+    }
+    SendMessageW(combo, CB_SETCURSEL, filter as usize, 0);
     ctl(
         hwnd,
         ID_REFRESH,
         bt,
-        w!("Refresh"),
+        w!("&Refresh"),
         BS_PUSHBUTTON as u32 | tab,
         0,
     );
@@ -269,8 +389,16 @@ unsafe fn create_controls(hwnd: HWND) {
         hwnd,
         ID_COPY,
         bt,
-        w!("Copy selected"),
+        w!("&Copy selected"),
         BS_PUSHBUTTON as u32 | tab,
+        0,
+    );
+    ctl(
+        hwnd,
+        ID_LIST_LABEL,
+        st,
+        w!("&Adapters"),
+        left & !SS_NOPREFIX,
         0,
     );
     let list = ctl(
@@ -294,18 +422,26 @@ unsafe fn create_controls(hwnd: HWND) {
         c.pszText = t.as_ptr() as *mut u16;
         SendMessageW(list, LVM_INSERTCOLUMNW, i, &c as *const _ as LPARAM);
     }
+    SendMessageW(
+        list,
+        LVM_SETCOLUMNORDERARRAY,
+        COLS,
+        COLUMN_ORDER.as_ptr() as LPARAM,
+    );
+    SetWindowSubclass(list, Some(list_proc), 1, 0);
+    sort_arrows();
     ctl(
         hwnd,
         ID_HINT,
         st,
-        w!("Right-click an adapter: Include / Exclude / Automatic. Automatic virtual detection is a heuristic; use Include only for the intended interface."),
+        w!("Right-click an adapter (or press Shift+F10): Include / Exclude / Automatic. Automatic virtual detection is a heuristic; use Include only for the intended interface."),
         left,
         0,
     );
     let chk = BS_AUTOCHECKBOX as u32 | tab;
-    ctl(hwnd, ID_AUTO, bt, w!("Start with Windows"), chk, 0);
-    ctl(hwnd, ID_MIN, bt, w!("Start minimized to tray"), chk, 0);
-    ctl(hwnd, ID_DIAG, bt, w!("Show adapter diagnostics"), chk, 0);
+    ctl(hwnd, ID_AUTO, bt, w!("Start &with Windows"), chk, 0);
+    ctl(hwnd, ID_MIN, bt, w!("Start &minimized to tray"), chk, 0);
+    ctl(hwnd, ID_DIAG, bt, w!("Show adapter &diagnostics"), chk, 0);
     ctl(hwnd, ID_PATH, st, w!(""), left | SS_ENDELLIPSIS, 0);
     ctl(
         hwnd,
@@ -319,24 +455,26 @@ unsafe fn create_controls(hwnd: HWND) {
         hwnd,
         ID_TOTRAY,
         bt,
-        w!("Minimize to Tray"),
+        w!("Minimize to &Tray"),
         BS_PUSHBUTTON as u32 | tab,
         0,
     );
-    ctl(hwnd, ID_EXIT, bt, w!("Exit"), BS_PUSHBUTTON as u32 | tab, 0);
+    ctl(
+        hwnd,
+        ID_EXIT,
+        bt,
+        w!("E&xit"),
+        BS_PUSHBUTTON as u32 | tab,
+        0,
+    );
 
-    let (auto, min, diag) = {
+    let (min, diag) = {
         let s = &state().settings;
-        (
-            s.auto_start_with_windows,
-            s.start_minimized_to_tray,
-            s.show_diagnostics,
-        )
+        (s.start_minimized_to_tray, s.show_diagnostics)
     };
-    set_check(ID_AUTO, auto);
     set_check(ID_MIN, min);
     set_check(ID_DIAG, diag);
-    update_startup_path();
+    update_startup();
 }
 
 unsafe fn set_check(id: i32, on: bool) {
@@ -386,20 +524,16 @@ unsafe fn make_fonts(dpi: i32) {
             DeleteObject(f);
         }
     }
-    let list = item(ID_LIST);
-    for (i, (_, w)) in COLUMNS.iter().enumerate() {
-        SendMessageW(list, LVM_SETCOLUMNWIDTH, i, (w * dpi / 96) as LPARAM);
-    }
 }
 
-unsafe fn place(id: i32, x: i32, y: i32, w: i32, h: i32) {
+unsafe fn place(id: i32, a: Area) {
     SetWindowPos(
         item(id),
         null_mut(),
-        x,
-        y,
-        w.max(0),
-        h.max(0),
+        a.x,
+        a.y,
+        a.w,
+        a.h,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
 }
@@ -417,64 +551,319 @@ unsafe fn repaint_all(hwnd: HWND) {
 unsafe fn layout() {
     let hwnd = ui().hwnd;
     let dpi = ui().dpi;
-    let d = |v: i32| v * dpi / 96;
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
-    let (cw, ch) = (rc.right, rc.bottom);
-    let m = d(24);
-    let w = cw - 2 * m;
-    let mut y = m;
-    place(ID_LIVE, cw - m - d(110), y, d(110), d(28));
-    place(ID_TITLE, m, y, w - d(124), d(32));
-    place(ID_SUB, m, y + d(34), w - d(124), d(20));
-    y += d(68);
-    place(ID_CAP, m, y, w, d(18));
-    place(ID_SPEED, m, y + d(18), w, d(64));
-    place(ID_ADAPTER, m, y + d(82), w, d(40));
-    y += d(138);
-
-    let by = ch - m - d(34);
-    place(ID_TRAY, m, by, w - d(280), d(34));
-    place(ID_EXIT, cw - m - d(90), by, d(90), d(34));
-    place(ID_TOTRAY, cw - m - d(90) - d(8) - d(150), by, d(150), d(34));
-    let sy = by - d(76);
-    let cb = [(ID_AUTO, 190), (ID_MIN, 220), (ID_DIAG, 220)];
-    let mut x = m;
-    for (id, cwid) in cb {
-        place(id, x, sy, d(cwid), d(26));
-        x += d(cwid + 8);
+    let p = plan(rc.right, rc.bottom, dpi, ui().dark);
+    let (title, big) = {
+        let u = ui();
+        u.panels = [p.speed_panel, p.check_panel, p.list];
+        (u.title, u.big)
+    };
+    let none = Area::default();
+    for (id, a) in [
+        (ID_TITLE, p.title),
+        (ID_SUB, p.sub.unwrap_or(none)),
+        (ID_LIVE, p.live),
+        (ID_CAP, p.cap.unwrap_or(none)),
+        (ID_SPEED, p.speed),
+        (ID_ADAPTER, p.adapter),
+        (ID_COUNT, p.count),
+        (
+            ID_FILTER_LABEL,
+            Area {
+                w: 0,
+                h: 0,
+                ..p.filter
+            },
+        ),
+        (ID_REFRESH, p.refresh),
+        (ID_COPY, p.copy),
+        (
+            ID_LIST_LABEL,
+            Area {
+                w: 0,
+                h: 0,
+                ..p.list
+            },
+        ),
+        (ID_LIST, p.list),
+        (ID_HINT, p.hint.unwrap_or(none)),
+        (ID_AUTO, p.checks[0]),
+        (ID_MIN, p.checks[1]),
+        (ID_DIAG, p.checks[2]),
+        (ID_PATH, p.path),
+        (ID_TRAY, p.tray),
+        (ID_TOTRAY, p.to_tray),
+        (ID_EXIT, p.exit),
+    ] {
+        place(id, a);
     }
-    place(ID_PATH, m, sy + d(30), w, d(20));
-
-    let top = y;
-    let bottom = sy - d(12);
-    let (bw, gap) = (d(120), d(6));
-    let right = m + w;
-    place(ID_COPY, right - bw, top, bw, d(28));
-    place(ID_REFRESH, right - 2 * bw - gap, top, bw, d(28));
-    place(
-        ID_FILTER,
-        right - 2 * bw - gap - d(135) - gap,
-        top,
-        d(135),
-        d(200),
-    );
-    place(
-        ID_COUNT,
-        m,
-        top,
-        w - 2 * bw - d(135) - 3 * gap - d(8),
-        d(28),
-    );
-    place(ID_LIST, m, top + d(34), w, bottom - top - d(34) - d(40));
-    place(ID_HINT, m, bottom - d(34), w, d(34));
+    place_combo(p.filter, dpi);
+    let speed_font = if p.compact { title } else { big };
+    SendMessageW(item(ID_SPEED), WM_SETFONT, speed_font as WPARAM, 1);
+    update_visibility(p.compact);
+    fit_list();
 }
 
-unsafe fn show_diagnostics_controls(on: bool) {
-    let cmd = if on { SW_SHOW } else { SW_HIDE };
-    for id in [ID_COUNT, ID_FILTER, ID_REFRESH, ID_COPY, ID_LIST, ID_HINT] {
-        ShowWindow(item(id), cmd);
+/// A drop-down list chooses its own closed height: adjust the selection field until it matches the
+/// buttons beside it.
+unsafe fn place_combo(a: Area, dpi: i32) {
+    let combo = item(ID_FILTER);
+    // The height passed here is that of the open list.
+    place(
+        ID_FILTER,
+        Area {
+            h: 200 * dpi / 96,
+            ..a
+        },
+    );
+    let mut r: RECT = zeroed();
+    GetWindowRect(combo, &mut r);
+    let height = r.bottom - r.top;
+    SendMessageW(combo, CB_SETITEMHEIGHT, 0, (22 * dpi / 96) as LPARAM);
+    let field = SendMessageW(combo, CB_GETITEMHEIGHT, usize::MAX, 0) as i32;
+    if height != a.h && field > 0 {
+        let wanted = (field + a.h - height).max(1);
+        SendMessageW(combo, CB_SETITEMHEIGHT, usize::MAX, wanted as LPARAM);
     }
+}
+
+unsafe fn update_visibility(compact: bool) {
+    let diagnostics = state().settings.show_diagnostics;
+    let show = |id: i32, on: bool| {
+        ShowWindow(item(id), if on { SW_SHOWNA } else { SW_HIDE });
+    };
+    show(ID_SUB, !compact);
+    show(ID_CAP, !compact);
+    for id in [
+        ID_COUNT,
+        ID_FILTER_LABEL,
+        ID_FILTER,
+        ID_REFRESH,
+        ID_COPY,
+        ID_LIST_LABEL,
+        ID_LIST,
+    ] {
+        show(id, diagnostics);
+    }
+    show(ID_HINT, diagnostics && !compact);
+}
+
+// ---- columns ----
+
+/// Makes the columns fill the list, keeping the widths the user chose.
+unsafe fn fit_list() {
+    let list = item(ID_LIST);
+    let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    // Never fight a drag that is in progress.
+    if !header.is_null() && GetCapture() == header {
+        return;
+    }
+    let mut rc: RECT = zeroed();
+    GetClientRect(list, &mut rc);
+    if rc.right <= 0 {
+        return;
+    }
+    let wanted = fit_columns(rc.right, ui().dpi, &session().widths);
+    for (i, w) in wanted.into_iter().enumerate() {
+        if SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32 != w {
+            SendMessageW(list, LVM_SETCOLUMNWIDTH, i, w as LPARAM);
+        }
+    }
+}
+
+unsafe fn column_sized(col: usize) {
+    if col >= COLS {
+        return;
+    }
+    let px = SendMessageW(item(ID_LIST), LVM_GETCOLUMNWIDTH, col, 0) as i32;
+    session().widths[col] = Some(logical(px, ui().dpi));
+    fit_list();
+}
+
+unsafe fn sort_arrows() {
+    let header = SendMessageW(item(ID_LIST), LVM_GETHEADER, 0, 0) as HWND;
+    let sort = ui().sort;
+    for i in 0..COLS {
+        let mut it: HDITEMW = zeroed();
+        it.mask = HDI_FORMAT;
+        if SendMessageW(header, HDM_GETITEMW, i, &mut it as *mut _ as LPARAM) == 0 {
+            continue;
+        }
+        it.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+        if let Some(s) = sort.filter(|s| s.col == i) {
+            it.fmt |= if s.asc { HDF_SORTUP } else { HDF_SORTDOWN };
+        }
+        SendMessageW(header, HDM_SETITEMW, i, &it as *const _ as LPARAM);
+    }
+}
+
+/// Ctrl+NumPad+ makes the list autosize every column without a header notification: remember the
+/// result as the user's widths, or the next refresh would undo it.
+unsafe fn columns_autosized(list: HWND) {
+    let dpi = ui().dpi;
+    for col in 0..COLS {
+        let px = SendMessageW(list, LVM_GETCOLUMNWIDTH, col, 0) as i32;
+        session().widths[col] = Some(logical(px, dpi));
+    }
+}
+
+/// The header reports to the list view, so resizing and the dark header are picked up here.
+unsafe extern "system" fn list_proc(
+    list: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if msg == WM_NOTIFY {
+        let nm = &*(lp as *const NMHDR);
+        if nm.hwndFrom == SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND {
+            match nm.code {
+                HDN_ENDTRACKW | HDN_DIVIDERDBLCLICKW => {
+                    let col = (*(lp as *const NMHEADERW)).iItem as usize;
+                    // The new width is in place only after the list view has handled this.
+                    PostMessageW(ui().hwnd, WM_COLUMN_SIZED, col, 0);
+                }
+                NM_CUSTOMDRAW if ui().dark => {
+                    let (dpi, sort) = {
+                        let u = ui();
+                        (u.dpi, u.sort)
+                    };
+                    return skin::draw_header(&*(lp as *const NMCUSTOMDRAW), dpi, sort);
+                }
+                _ => {}
+            }
+        }
+    } else if msg == WM_KEYDOWN && wp == VK_ADD as WPARAM && GetKeyState(VK_CONTROL as i32) < 0 {
+        let result = DefSubclassProc(list, msg, wp, lp);
+        columns_autosized(list);
+        return result;
+    } else if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(list, Some(list_proc), id);
+    }
+    DefSubclassProc(list, msg, wp, lp)
+}
+
+/// The dark filter paints itself; focus and selection changes must reach that paint.
+unsafe extern "system" fn combo_proc(
+    combo: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if msg == WM_PAINT && ui().dark {
+        let dpi = ui().dpi;
+        skin::draw_combo(combo, dpi);
+        return 0;
+    }
+    if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(combo, Some(combo_proc), id);
+    }
+    let result = DefSubclassProc(combo, msg, wp, lp);
+    if ui().dark
+        && matches!(
+            msg,
+            WM_SETFOCUS | WM_KILLFOCUS | WM_UPDATEUISTATE | CB_SETCURSEL
+        )
+    {
+        InvalidateRect(combo, null(), 0);
+    }
+    result
+}
+
+// ---- theme ----
+
+unsafe fn apply_skin(dark: bool) {
+    let changed = core::mem::replace(&mut ui().dark, dark) != dark;
+    let targets = skin::Targets {
+        window: ui().hwnd,
+        list: item(ID_LIST),
+        combo: item(ID_FILTER),
+        badge: item(ID_LIVE),
+    };
+    skin::apply(&targets, dark);
+    // The panels (and the inset inside them) exist only in the dark look.
+    if changed {
+        layout();
+    }
+}
+
+unsafe fn refresh_theme() {
+    let dark = theme::window_dark();
+    if dark != ui().dark {
+        apply_skin(dark);
+    }
+}
+
+unsafe fn paint_background(dc: HDC) {
+    let (hwnd, dpi, panels) = {
+        let u = ui();
+        (u.hwnd, u.dpi, u.panels)
+    };
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    skin::fill(dc, &rc, skin::BG);
+    let rect = |a: Area, grow: i32| RECT {
+        left: a.x - grow,
+        top: a.y - grow,
+        right: a.x + a.w + grow,
+        bottom: a.y + a.h + grow,
+    };
+    skin::panel(dc, &rect(panels[0], 0), dpi);
+    skin::panel(dc, &rect(panels[1], 0), dpi);
+    if state().settings.show_diagnostics {
+        skin::list_frame(dc, &rect(panels[2], 1));
+    }
+}
+
+unsafe fn control_colour(dc: HDC, control: HWND) -> LRESULT {
+    let (background, text) = match GetDlgCtrlID(control) {
+        ID_TITLE => (skin::BG, skin::WHITE),
+        ID_SUB | ID_HINT => (skin::BG, skin::MUTED),
+        ID_COUNT => (skin::BG, skin::ACCENT),
+        ID_LIVE => skin::badge_colours(ui().badge),
+        ID_CAP => (skin::PANEL, skin::ACCENT),
+        ID_SPEED => (skin::PANEL, skin::WHITE),
+        ID_ADAPTER | ID_PATH => (skin::PANEL, skin::MUTED),
+        ID_AUTO | ID_MIN | ID_DIAG => (skin::PANEL, skin::SECONDARY),
+        _ => (skin::BG, skin::SECONDARY),
+    };
+    skin::ctl_colour(dc, background, text)
+}
+
+// ---- focus ----
+
+unsafe fn save_focus() {
+    let focus = GetFocus();
+    if !focus.is_null() && IsChild(ui().hwnd, focus) != 0 {
+        ui().focus = focus;
+    }
+}
+
+/// The control that had the keyboard before, else the list (or the first checkbox without diagnostics).
+unsafe fn restore_focus() {
+    let hwnd = ui().hwnd;
+    if hwnd.is_null() {
+        return;
+    }
+    let usable = |h: HWND| {
+        !h.is_null()
+            && IsChild(hwnd, h) != 0
+            && GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE != 0
+    };
+    let mut target = ui().focus;
+    if !usable(target) {
+        target = item(if state().settings.show_diagnostics {
+            ID_LIST
+        } else {
+            ID_AUTO
+        });
+    }
+    SetFocus(target);
 }
 
 // ---- data ----
@@ -489,13 +878,12 @@ fn collect_entries() {
     }
 }
 
+unsafe fn selected_row(list: HWND) -> LRESULT {
+    SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM)
+}
+
 unsafe fn selected_id() -> Option<String> {
-    let i = SendMessageW(
-        item(ID_LIST),
-        LVM_GETNEXTITEM,
-        usize::MAX,
-        LVNI_SELECTED as LPARAM,
-    );
+    let i = selected_row(item(ID_LIST));
     let u = ui();
     let e = u.view.get(usize::try_from(i).ok()?)?;
     Some(u.entries.get(*e as usize)?.id.clone())
@@ -527,27 +915,28 @@ unsafe fn apply_view_keeping(sel: Option<String>) {
         return;
     }
     let list = item(ID_LIST);
-    let (n, pos, count, adapter) = {
+    let (n, pos, count) = {
         let u = ui();
         build_view(&u.entries, u.filter, u.sort, &mut u.view);
         let pos = sel.and_then(|id| u.view.iter().position(|&e| u.entries[e as usize].id == id));
-        (
-            u.view.len(),
-            pos,
-            count_text(&u.entries),
-            adapter_text(&u.entries),
-        )
+        (u.view.len(), pos, count_text(&u.entries))
     };
-    SendMessageW(
-        list,
-        LVM_SETITEMCOUNT,
-        n,
-        (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as LPARAM,
-    );
-    select_row(list, pos);
+    if SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) != n as LRESULT {
+        SendMessageW(
+            list,
+            LVM_SETITEMCOUNT,
+            n,
+            (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as LPARAM,
+        );
+    }
+    // Reselecting the same row would make screen readers announce it again on every refresh.
+    if usize::try_from(selected_row(list)).ok() != pos {
+        select_row(list, pos);
+    }
     InvalidateRect(list, null(), 0);
     set_text(ID_COUNT, &count);
-    set_text(ID_ADAPTER, &adapter);
+    // The vertical scrollbar may have appeared or gone.
+    fit_list();
 }
 
 unsafe fn refresh_list() {
@@ -561,33 +950,91 @@ unsafe fn refresh_list() {
 }
 
 unsafe fn update_speed() {
-    let cur = state().last;
-    if ui().shown == Some(cur) {
-        return;
+    let key = {
+        let s = state();
+        (s.last, s.included, s.read_ok)
+    };
+    {
+        let desc = state().provider.description();
+        let u = ui();
+        if u.shown == Some(key) && u.shown_desc == desc {
+            return;
+        }
+        u.shown = Some(key);
+        u.shown_desc.clear();
+        u.shown_desc.extend_from_slice(desc);
     }
-    ui().shown = Some(cur);
-    set_text(ID_SPEED, &speed_text(cur.0, cur.1, cur.2));
-    set_text(ID_LIVE, live_text(cur.0));
+    let ((available, measuring, value), included, read_ok) = key;
+    let badge = Badge::of(available, read_ok);
+    ui().badge = badge;
+    let line = if measuring && included == 0 {
+        "Reading adapters".to_string()
+    } else {
+        let diagnostics = state().settings.show_diagnostics;
+        let u = ui();
+        adapter_line(read_ok, included, &u.shown_desc, diagnostics, u.filter)
+    };
+    set_text(ID_SPEED, &speed_text(available, measuring, value));
+    set_text(ID_LIVE, badge.text());
+    set_text(ID_ADAPTER, &line);
+    if ui().dark {
+        InvalidateRect(item(ID_LIVE), null(), 1);
+    }
 }
 
 unsafe fn update_tray_status() {
-    let text = if state().registered {
+    let registered = state().registered;
+    ui().tray_shown = registered;
+    let mut text = if registered {
         format!(
             "Tray ready \u{b7} {}px",
             crate::render::icon_size(state().hwnd)
         )
     } else {
-        "Waiting for tray".to_string()
+        "Waiting for tray (see app.log)".to_string()
     };
+    if let Some(problem) = settings_problem() {
+        text.push_str(" \u{b7} ");
+        text.push_str(problem);
+    }
     set_text(ID_TRAY, &text);
 }
 
-unsafe fn update_startup_path() {
-    let text = match WindowsStartup::system().registered_command() {
-        Ok(Some(c)) => c,
-        Ok(None) => "Not registered for Windows sign-in".to_string(),
-        Err(e) => format!("Could not read Windows startup: {e}"),
+fn settings_problem() -> Option<&'static str> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::settings::LOAD_FAILED.load(Relaxed) {
+        Some("Settings unreadable (see app.log)")
+    } else if crate::settings::LOAD_CORRUPT.load(Relaxed) {
+        Some("Settings were corrupt: defaults loaded")
+    } else {
+        None
+    }
+}
+
+/// The Run value is shared with the .NET app, so the box is ticked only when it starts this executable.
+fn startup_view(registration: &Registration) -> (bool, String) {
+    match registration {
+        Registration::None => (false, "Not registered for Windows sign-in".to_string()),
+        Registration::ThisCopy(c) => (true, c.clone()),
+        Registration::OtherCopy(c) => (
+            false,
+            format!("Registered for another copy (tick to replace): {c}"),
+        ),
+    }
+}
+
+unsafe fn update_startup() {
+    let (on, text) = match WindowsStartup::system().registration() {
+        Ok(r) => startup_view(&r),
+        Err(e) => {
+            applog::error("Read Windows startup", &e);
+            (
+                state().settings.auto_start_with_windows,
+                format!("Could not read Windows startup: {e}"),
+            )
+        }
     };
+    set_check(ID_AUTO, on);
     set_text(ID_PATH, &text);
 }
 
@@ -598,9 +1045,18 @@ pub unsafe fn on_tick() {
         return;
     }
     update_speed();
+    if ui().tray_shown != state().registered {
+        update_tray_status();
+    }
+    let included = state().included;
     let due = {
         let u = ui();
         u.ticks += 1;
+        // The list and its count follow an adapter that came or went in the same tick as the speed.
+        if u.seen_included != included {
+            u.seen_included = included;
+            u.ticks = LIST_REFRESH_TICKS;
+        }
         u.ticks >= LIST_REFRESH_TICKS && !u.menu_open
     };
     if due {
@@ -622,6 +1078,7 @@ unsafe fn save(ns: &Settings) -> bool {
     match SettingsService::new(SettingsService::default_path()).save(ns) {
         Ok(()) => true,
         Err(e) => {
+            applog::error("Save settings", &e);
             msgbox(&e.to_string(), "Could not save settings");
             false
         }
@@ -653,16 +1110,16 @@ unsafe fn on_flag_changed(id: i32) {
             match startup.registered_command() {
                 Ok(c) => startup_before = Some(c),
                 Err(e) => {
+                    applog::error("Read Windows startup", &e);
                     msgbox(&e.to_string(), "Could not read Windows startup");
-                    set_check(ID_AUTO, ns.auto_start_with_windows);
-                    update_startup_path();
+                    update_startup();
                     return;
                 }
             }
             if let Err(e) = startup.set_enabled(on) {
+                applog::error("Change Windows startup", &e);
                 msgbox(&e.to_string(), "Could not change Windows startup");
-                set_check(ID_AUTO, ns.auto_start_with_windows);
-                update_startup_path();
+                update_startup();
                 return;
             }
             ns.auto_start_with_windows = startup.is_enabled().unwrap_or(on);
@@ -684,13 +1141,17 @@ unsafe fn on_flag_changed(id: i32) {
         set_check(id, prev);
         if let Some(before) = startup_before {
             if let Err(e) = WindowsStartup::system().restore(before) {
+                applog::error("Restore Windows startup", &e);
                 msgbox(&e.to_string(), "Could not restore Windows startup");
             }
         }
     }
-    update_startup_path();
+    update_startup();
     if id == ID_DIAG {
-        show_diagnostics_controls(state().settings.show_diagnostics);
+        layout();
+        repaint_all(ui().hwnd);
+        ui().shown = None;
+        update_speed();
         refresh_list();
     }
 }
@@ -750,8 +1211,21 @@ unsafe fn context_menu(lp: LPARAM) {
     let list = item(ID_LIST);
     let (mut x, mut y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
     if x == -1 && y == -1 {
-        let mut pt: POINT = zeroed();
-        GetCursorPos(&mut pt);
+        // Shift+F10 or the Menu key: open under the selected row, wherever the mouse is.
+        let Ok(row) = usize::try_from(selected_row(list)) else {
+            return;
+        };
+        SendMessageW(list, LVM_ENSUREVISIBLE, row, 0);
+        let mut r: RECT = zeroed();
+        r.left = LVIR_BOUNDS as i32;
+        if SendMessageW(list, LVM_GETITEMRECT, row, &mut r as *mut _ as LPARAM) == 0 {
+            return;
+        }
+        let mut pt = POINT {
+            x: r.left.max(0) + 24 * ui().dpi / 96,
+            y: r.bottom,
+        };
+        ClientToScreen(list, &mut pt);
         (x, y) = (pt.x, pt.y);
     } else {
         let mut hit: LVHITTESTINFO = zeroed();
@@ -765,6 +1239,7 @@ unsafe fn context_menu(lp: LPARAM) {
     }
     let Some(id) = selected_id() else { return };
     let mode = ui().entries.iter().find(|e| e.id == id).map(|e| e.mode);
+    dark::prepare_menus(ui().dark);
     let menu = CreatePopupMenu();
     let items: [(usize, &[u16], Mode); 3] = [
         (CMD_INCLUDE, w!("Include"), Mode::Include),
@@ -796,21 +1271,36 @@ unsafe fn context_menu(lp: LPARAM) {
     }
 }
 
-unsafe fn notify(lp: LPARAM) {
+unsafe fn notify(lp: LPARAM) -> LRESULT {
     let nm = &*(lp as *const NMHDR);
-    if nm.idFrom != ID_LIST as usize {
-        return;
+    let id = nm.idFrom as i32;
+    if nm.code == NM_CUSTOMDRAW {
+        if !ui().dark {
+            return CDRF_DODEFAULT as LRESULT;
+        }
+        let dpi = ui().dpi;
+        let cd = || &*(lp as *const NMCUSTOMDRAW);
+        return match id {
+            ID_LIST => skin::draw_row(lp),
+            ID_REFRESH | ID_COPY | ID_TOTRAY => skin::draw_button(cd(), dpi, false),
+            ID_EXIT => skin::draw_button(cd(), dpi, true),
+            ID_AUTO | ID_MIN | ID_DIAG => skin::draw_checkbox(cd(), dpi),
+            _ => CDRF_DODEFAULT as LRESULT,
+        };
+    }
+    if id != ID_LIST {
+        return 0;
     }
     match nm.code {
         LVN_GETDISPINFOW => {
             let di = &mut *(lp as *mut NMLVDISPINFOW);
             if di.item.mask & LVIF_TEXT == 0 || di.item.pszText.is_null() || di.item.cchTextMax < 1
             {
-                return;
+                return 0;
             }
             let u = ui();
             let Some(&e) = u.view.get(di.item.iItem as usize) else {
-                return;
+                return 0;
             };
             let text = cell(&u.entries[e as usize], di.item.iSubItem as usize);
             let max = di.item.cchTextMax as usize - 1;
@@ -823,11 +1313,24 @@ unsafe fn notify(lp: LPARAM) {
         }
         LVN_COLUMNCLICK => {
             let col = (*(lp as *const NMLISTVIEW)).iSubItem as usize;
-            let u = ui();
-            u.sort = Some(Sort::click(u.sort, col));
+            let sort = Some(Sort::click(ui().sort, col));
+            ui().sort = sort;
+            session().sort = sort;
+            sort_arrows();
             apply_view();
         }
         _ => {}
+    }
+    0
+}
+
+/// Esc closes an open filter list first, otherwise it hides the window like the close button.
+unsafe fn escape() {
+    let combo = item(ID_FILTER);
+    if SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+        SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
+    } else {
+        hide_to_tray();
     }
 }
 
@@ -836,15 +1339,21 @@ unsafe fn command(wp: WPARAM) {
     match id {
         ID_FILTER if code == CBN_SELCHANGE => {
             let i = SendMessageW(item(ID_FILTER), CB_GETCURSEL, 0, 0);
-            ui().filter = Filter::from_index(i);
+            let filter = Filter::from_index(i);
+            ui().filter = filter;
+            session().filter = filter;
             apply_view();
+            // The advice under the speed depends on what the filter leaves in the list.
+            ui().shown = None;
+            update_speed();
         }
         ID_REFRESH if code == BN_CLICKED => refresh_list(),
         ID_COPY if code == BN_CLICKED => copy_selected(),
         ID_AUTO | ID_MIN | ID_DIAG if code == BN_CLICKED => on_flag_changed(id),
         ID_TOTRAY if code == BN_CLICKED => hide_to_tray(),
         ID_EXIT if code == BN_CLICKED => exit_app(),
-        2 => hide_to_tray(),
+        // IDCANCEL, sent by IsDialogMessageW for Esc.
+        2 => escape(),
         _ => {}
     }
 }
@@ -856,7 +1365,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let dpi = GetDpiForWindow(hwnd) as i32;
             create_controls(hwnd);
             make_fonts(dpi);
-            show_diagnostics_controls(state().settings.show_diagnostics);
+            if theme::window_dark() {
+                apply_skin(true);
+            }
             layout();
             0
         }
@@ -864,6 +1375,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if wp != SIZE_MINIMIZED as WPARAM && !ui().hwnd.is_null() {
                 layout();
                 repaint_all(hwnd);
+                if GetFocus() == hwnd {
+                    restore_focus();
+                }
             }
             0
         }
@@ -894,15 +1408,68 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             );
             layout();
             repaint_all(hwnd);
+            PostMessageW(hwnd, WM_REFIT, 0, 0);
+            0
+        }
+        WM_REFIT => {
+            fit_list();
+            0
+        }
+        WM_COLUMN_SIZED => {
+            column_sized(wp);
+            0
+        }
+        // Theme, high contrast and system colour changes are broadcast to top-level windows.
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            refresh_theme();
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_SYSCOLORCHANGE => {
+            refresh_theme();
+            // Common controls only learn of new system colours from their parent.
+            let list = item(ID_LIST);
+            SendMessageW(list, WM_SYSCOLORCHANGE, wp, lp);
+            skin::list_colours(list, ui().dark);
+            repaint_all(hwnd);
+            0
+        }
+        WM_ERASEBKGND if ui().dark => {
+            paint_background(wp as HDC);
+            1
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN if ui().dark => control_colour(wp as HDC, lp as HWND),
+        WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT if ui().dark => {
+            skin::ctl_colour(wp as HDC, skin::LIST_BG, skin::TEXT)
+        }
+        // Remember the focused control and give it back, as a dialog would.
+        WM_ACTIVATE => {
+            if wp & 0xFFFF == WA_INACTIVE as WPARAM {
+                save_focus();
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_SYSCOMMAND => {
+            if wp & 0xFFF0 == SC_MINIMIZE as WPARAM {
+                save_focus();
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_SETFOCUS => {
+            restore_focus();
             0
         }
         WM_COMMAND => {
             command(wp);
             0
         }
-        WM_NOTIFY => {
-            notify(lp);
-            0
+        WM_NOTIFY => notify(lp),
+        WM_DRAWITEM if wp == ID_FILTER as WPARAM => {
+            let (dpi, dark) = {
+                let u = ui();
+                (u.dpi, u.dark)
+            };
+            skin::draw_combo_item(&*(lp as *const DRAWITEMSTRUCT), dpi, dark);
+            1
         }
         WM_CONTEXTMENU if wp as HWND == item(ID_LIST) => {
             context_menu(lp);
@@ -935,7 +1502,17 @@ mod tests {
 
     #[test]
     fn control_ids_are_contiguous_and_unique() {
-        assert_eq!((LAST_ID - FIRST_ID + 1) as usize, 19);
+        assert_eq!((LAST_ID - FIRST_ID + 1) as usize, 21);
+    }
+
+    #[test]
+    fn startup_box_is_ticked_only_for_this_copy() {
+        let c = || "C:\\a.exe".to_string();
+        assert!(!startup_view(&Registration::None).0);
+        assert_eq!(startup_view(&Registration::ThisCopy(c())), (true, c()));
+        let (on, text) = startup_view(&Registration::OtherCopy(c()));
+        assert!(!on && text.starts_with("Registered for another copy"));
+        assert!(text.ends_with(&c()));
     }
 
     #[test]

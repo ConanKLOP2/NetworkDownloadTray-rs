@@ -29,15 +29,16 @@ impl Entry {
     }
 }
 
+/// Titles and default logical widths; `layout.rs` stretches Name, Description and Reason.
 pub const COLUMNS: [(&str, i32); 9] = [
-    ("Included", 75),
-    ("Name", 145),
-    ("Mode", 90),
-    ("Type", 125),
-    ("Status", 90),
-    ("Description", 240),
-    ("Received bytes", 145),
-    ("Reason", 240),
+    ("Included", 70),
+    ("Name", 200),
+    ("Mode", 80),
+    ("Type", 105),
+    ("Status", 75),
+    ("Description", 220),
+    ("Received bytes", 120),
+    ("Reason", 200),
     ("Adapter ID", 285),
 ];
 
@@ -181,15 +182,25 @@ pub fn count_text(entries: &[Entry]) -> String {
     )
 }
 
-/// The single included adapter's description, otherwise `N active adapters` (as in the .NET reader).
-pub fn adapter_text(entries: &[Entry]) -> String {
-    let mut it = entries.iter().filter(|e| e.included);
-    match (it.next(), it.next()) {
-        (Some(e), None) => e.desc.clone(),
-        (first, _) => {
-            let n = first.map_or(0, |_| 2 + it.count());
-            format!("{n} active adapters")
+/// The line under the speed, from the same sample as the speed: the single included adapter's
+/// description, a count, or why there is no speed and what to do about it.
+pub fn adapter_line(
+    read_ok: bool,
+    included: usize,
+    desc: &[u16],
+    diagnostics: bool,
+    filter: Filter,
+) -> String {
+    match included {
+        _ if !read_ok => "Network statistics unavailable".into(),
+        // The Included filter leaves nothing to right-click.
+        0 if diagnostics && filter == Filter::Included => {
+            "No included adapter - choose All adapters, then right-click one to Include it".into()
         }
+        0 if diagnostics => "No included adapter - right-click an adapter to Include it".into(),
+        0 => "No included adapter - turn on Show adapter diagnostics to Include one".into(),
+        1 => String::from_utf16_lossy(desc),
+        n => format!("{n} included adapters"),
     }
 }
 
@@ -203,11 +214,28 @@ pub fn speed_text(available: bool, measuring: bool, value: u32) -> String {
     }
 }
 
-pub fn live_text(available: bool) -> &'static str {
-    if available {
-        "LIVE"
-    } else {
-        "OFFLINE"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Badge {
+    Live,
+    NoAdapter,
+    Offline,
+}
+
+impl Badge {
+    pub fn of(available: bool, read_ok: bool) -> Badge {
+        match (available, read_ok) {
+            (true, _) => Badge::Live,
+            (false, true) => Badge::NoAdapter,
+            (false, false) => Badge::Offline,
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Badge::Live => "LIVE",
+            Badge::NoAdapter => "NO ADAPTER",
+            Badge::Offline => "OFFLINE",
+        }
     }
 }
 
@@ -344,18 +372,18 @@ mod tests {
 
     #[test]
     fn summary_texts() {
-        let none: [Entry; 0] = [];
-        assert_eq!(adapter_text(&none), "0 active adapters");
+        let desc: Vec<u16> = "a adapter".encode_utf16().collect();
+        let line = |ok, n, d: &[u16], diag| adapter_line(ok, n, d, diag, Filter::All);
+        assert_eq!(line(true, 1, &desc, true), "a adapter");
+        assert_eq!(line(true, 3, &desc, true), "3 included adapters");
+        assert!(line(true, 0, &[], true).contains("- right-click"));
+        assert!(line(true, 0, &[], false).contains("Show adapter diagnostics"));
+        assert_eq!(line(false, 0, &[], true), "Network statistics unavailable");
+        let filtered = |f| adapter_line(true, 0, &[], true, f);
+        assert!(filtered(Filter::Included).contains("choose All adapters"));
+        assert_eq!(filtered(Filter::Excluded), filtered(Filter::All));
         let one = [entry("a", 1, true), entry("b", 1, false)];
-        assert_eq!(adapter_text(&one), "a adapter");
         assert_eq!(count_text(&one), "1 included / 2 adapters");
-        let two = [
-            entry("a", 1, true),
-            entry("b", 1, true),
-            entry("c", 1, true),
-        ];
-        assert_eq!(adapter_text(&two), "3 active adapters");
-        assert_eq!(adapter_text(&two[..2]), "2 active adapters");
     }
 
     #[test]
@@ -363,8 +391,9 @@ mod tests {
         assert_eq!(speed_text(true, true, 0), "Measuring...");
         assert_eq!(speed_text(true, false, 123), "123 Mbps");
         assert_eq!(speed_text(false, false, 0), "Unavailable");
-        assert_eq!(live_text(true), "LIVE");
-        assert_eq!(live_text(false), "OFFLINE");
+        assert_eq!(Badge::of(true, true).text(), "LIVE");
+        assert_eq!(Badge::of(false, true).text(), "NO ADAPTER");
+        assert_eq!(Badge::of(false, false).text(), "OFFLINE");
     }
 
     #[test]

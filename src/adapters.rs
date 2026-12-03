@@ -170,6 +170,8 @@ pub fn watch_changes() {
     };
     if ok {
         NOTIFY_HANDLE.store(h, Ordering::Release);
+    } else {
+        crate::applog::error("Watch network changes", "NotifyIpInterfaceChange failed");
     }
 }
 

@@ -1,3 +1,4 @@
+use crate::applog;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ impl Settings {
 
 /// Set when an existing settings file could not be read at startup: the in-memory defaults must never overwrite it.
 pub static LOAD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set when a corrupt settings file was replaced by defaults (the window says so).
+pub static LOAD_CORRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Like .NET `File.ReadAllText`: honors UTF-8 / UTF-16 BOMs, otherwise UTF-8.
 fn decode(bytes: &[u8]) -> Option<String> {
@@ -77,6 +80,10 @@ impl SettingsService {
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
                     LOAD_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    applog::error(
+                        "Read settings",
+                        format_args!("{}: {e}", self.path.display()),
+                    );
                 }
                 return Settings::new();
             }
@@ -86,7 +93,16 @@ impl SettingsService {
             None => {
                 let mut name = self.path.clone().into_os_string();
                 name.push(".corrupt");
-                let _ = std::fs::copy(&self.path, name);
+                let backup = match std::fs::copy(&self.path, name) {
+                    Ok(_) => "backed up to .corrupt".to_string(),
+                    Err(e) => format!("backup failed: {e}"),
+                };
+                LOAD_CORRUPT.store(true, std::sync::atomic::Ordering::Relaxed);
+                let path = self.path.display();
+                applog::error(
+                    "Parse settings",
+                    format_args!("{path} is corrupt, using defaults; {backup}"),
+                );
                 Settings::new()
             }
         }

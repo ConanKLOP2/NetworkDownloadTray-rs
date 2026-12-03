@@ -3,6 +3,7 @@ use crate::tracker::Tracker;
 
 pub const FULL_READ_INTERVAL_MS: u64 = 5_000;
 pub const HOT_LIMIT: usize = 8;
+const DESC_MAX: usize = 128;
 
 struct Hot {
     guid: [u8; 16],
@@ -22,6 +23,8 @@ pub struct Provider<N: Native> {
     last_full_ms: u64,
     seen_generation: u32,
     pub last_read_full: bool,
+    desc: [u16; DESC_MAX],
+    desc_len: usize,
 }
 
 impl<N: Native> Provider<N> {
@@ -35,12 +38,20 @@ impl<N: Native> Provider<N> {
             last_full_ms: 0,
             seen_generation: 0,
             last_read_full: true,
+            desc: [0; DESC_MAX],
+            desc_len: 0,
         }
     }
 
     /// The next read is a full one (overrides changed, baseline reset, resume).
     pub fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    /// Description of the first included adapter as of the last full read (the hot set cannot change
+    /// between full reads), cut to what a tooltip can hold.
+    pub fn description(&self) -> &[u16] {
+        &self.desc[..self.desc_len]
     }
 
     /// Adds every included adapter to `tracker` (which must be inside `begin`..`finish`).
@@ -85,8 +96,14 @@ impl<N: Native> Provider<N> {
         let generation = self.native.generation();
         self.scratch.clear();
         let scratch = &mut self.scratch;
+        let (desc, desc_len) = (&mut self.desc, &mut self.desc_len);
+        *desc_len = 0;
         let ok = self.native.full(|r| {
             if decide(r, overrides).included {
+                if scratch.is_empty() {
+                    *desc_len = r.desc.len().min(DESC_MAX);
+                    desc[..*desc_len].copy_from_slice(&r.desc[..*desc_len]);
+                }
                 tracker.add(r.guid, r.in_octets);
                 scratch.push(Hot {
                     guid: r.guid,
@@ -99,6 +116,7 @@ impl<N: Native> Provider<N> {
         if !ok {
             self.scratch.clear();
             self.hot.clear();
+            self.desc_len = 0;
             self.fast_ok = false;
             self.dirty = true;
             return false;
@@ -397,6 +415,23 @@ mod tests {
     }
 
     #[test]
+    fn the_description_is_that_of_the_included_adapter_and_clears_on_failure() {
+        let mut virt = fake(1, 0);
+        virt.virt = true;
+        let mut p = provider(vec![virt, fake(2, 0)]);
+        let mut t = Tracker::new();
+        tick(&mut p, &mut t, 0, 0);
+        assert_eq!(String::from_utf16_lossy(p.description()), "Intel");
+        tick(&mut p, &mut t, 1000, 0);
+        assert_eq!(String::from_utf16_lossy(p.description()), "Intel");
+        p.native.fail_full = true;
+        p.invalidate();
+        t.begin(2.0);
+        assert!(!p.read(2000, &Overrides::new(), &mut t));
+        assert!(p.description().is_empty());
+    }
+
+    #[test]
     fn steady_ticks_do_not_allocate() {
         let mut p = provider(vec![fake(1, 0), fake(2, 0)]);
         let mut t = Tracker::new();
@@ -408,7 +443,15 @@ mod tests {
             p.native.rows[0].octets += 1000;
             t.begin(ms as f64 / 1000.0);
             p.read(ms, &Overrides::new(), &mut t);
-            t.finish();
+            let r = t.finish();
+            let mut tip = [0u16; 128];
+            crate::render::write_tip(
+                &mut tip,
+                r.measuring(),
+                r.available(),
+                r.value(),
+                crate::render::Source::Adapter(p.description()),
+            );
         }
         assert_eq!(crate::alloc_count::get() - before, 0);
         assert!(!p.last_read_full);

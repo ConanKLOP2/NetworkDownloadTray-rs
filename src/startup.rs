@@ -105,6 +105,14 @@ impl StartupStore for RegistryStartupStore {
     }
 }
 
+/// What the Run value (shared with the .NET app, same value name) points at.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Registration {
+    None,
+    ThisCopy(String),
+    OtherCopy(String),
+}
+
 /// Port of the .NET `WindowsStartupService`; the registered command is the quoted exe path, no arguments.
 pub struct WindowsStartup<S: StartupStore> {
     store: S,
@@ -127,6 +135,28 @@ impl<S: StartupStore> WindowsStartup<S> {
 
     pub fn registered_command(&self) -> io::Result<Option<String>> {
         self.store.read()
+    }
+
+    /// Whether Windows sign-in starts this executable or another one (the .NET app, another folder).
+    pub fn registration(&self) -> io::Result<Registration> {
+        let command = match self.registered_command()? {
+            Some(c) if !c.trim().is_empty() => c,
+            _ => return Ok(Registration::None),
+        };
+        let c = command.trim();
+        let target = c
+            .strip_prefix('"')
+            .map_or(c, |t| t.split('"').next().unwrap_or(t));
+        let ours = self
+            .exe
+            .as_deref()
+            .and_then(Path::to_str)
+            .is_some_and(|e| e.to_lowercase() == target.to_lowercase());
+        Ok(if ours {
+            Registration::ThisCopy(command)
+        } else {
+            Registration::OtherCopy(command)
+        })
     }
 
     pub fn is_enabled(&self) -> io::Result<bool> {
@@ -158,9 +188,11 @@ impl<S: StartupStore> WindowsStartup<S> {
             || !is_exe
             || name.eq_ignore_ascii_case("dotnet.exe")
         {
-            return Err(bad(
-                "Start the published NetworkDownloadTray.exe before enabling startup.",
-            ));
+            return Err(bad(concat!(
+                "Run the published ",
+                env!("CARGO_PKG_NAME"),
+                ".exe before enabling startup."
+            )));
         }
         let command = format!("\"{}\"", path.display());
         self.store.write(Some(&command))
@@ -217,6 +249,47 @@ mod tests {
         s.set_enabled(false).unwrap();
         assert!(!s.is_enabled().unwrap() && fake.read().unwrap().is_none());
         s.set_enabled(false).unwrap();
+    }
+
+    #[test]
+    fn registration_tells_this_copy_from_another() {
+        let fake = Fake::default();
+        let s = svc(&fake, Some(r"C:\Rust\ndt-rust-tray.exe"));
+        let set = |c: &str| *fake.0.borrow_mut() = Some(c.to_string());
+        assert_eq!(s.registration().unwrap(), Registration::None);
+        set("  ");
+        assert_eq!(s.registration().unwrap(), Registration::None);
+        for own in [
+            r#""c:\rust\NDT-RUST-TRAY.exe""#,
+            r"C:\Rust\ndt-rust-tray.exe",
+        ] {
+            set(own);
+            assert_eq!(
+                s.registration().unwrap(),
+                Registration::ThisCopy(own.into())
+            );
+        }
+        for other in [
+            r#""C:\Net\NetworkDownloadTray.exe""#,
+            r#""C:\Rust\ndt-rust-tray.exe.old""#,
+        ] {
+            set(other);
+            assert_eq!(
+                s.registration().unwrap(),
+                Registration::OtherCopy(other.into())
+            );
+        }
+    }
+
+    #[test]
+    fn the_enable_error_names_this_executable() {
+        let e = svc(&Fake::default(), Some(r"C:\x\app.dll"))
+            .set_enabled(true)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Run the published ndt-rust-tray.exe before enabling startup."
+        );
     }
 
     #[test]
