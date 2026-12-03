@@ -1,3 +1,4 @@
+use core::mem::{offset_of, size_of};
 use core::ptr::{null, null_mut, read_unaligned};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -14,6 +15,19 @@ const DESC_OFF: usize = 542;
 const TYPE_OFF: usize = 1128;
 const STATUS_OFF: usize = 1156;
 const INOCTETS_OFF: usize = 1208;
+
+// A wrong constant above must not compile: they mirror the system structures.
+const _: () = {
+    assert!(offset_of!(MIB_IF_TABLE2, Table) == ROWS);
+    assert!(size_of::<MIB_IF_ROW2>() == STRIDE);
+    assert!(offset_of!(MIB_IF_ROW2, InterfaceLuid) == 0);
+    assert!(offset_of!(MIB_IF_ROW2, InterfaceGuid) == GUID_OFF);
+    assert!(offset_of!(MIB_IF_ROW2, Alias) == ALIAS_OFF);
+    assert!(offset_of!(MIB_IF_ROW2, Description) == DESC_OFF);
+    assert!(offset_of!(MIB_IF_ROW2, Type) == TYPE_OFF);
+    assert!(offset_of!(MIB_IF_ROW2, OperStatus) == STATUS_OFF);
+    assert!(offset_of!(MIB_IF_ROW2, InOctets) == INOCTETS_OFF);
+};
 
 pub const STATUS_UP: i32 = 1;
 const TYPE_ETHERNET: u32 = 6;

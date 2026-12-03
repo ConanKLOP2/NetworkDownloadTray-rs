@@ -5,5 +5,18 @@ fn main() {
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}/app.manifest");
+        // DLL planting: static imports resolve from System32 only (0x800). wtsapi32 is delay-loaded because
+        // its own static import of SspiCli ignores that flag; main() restricts the search before the first call.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:wtsapi32.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // The unit-test build of the binary has no WTS call left to delay.
+        println!("cargo:rustc-link-arg-bins=/IGNORE:4199");
+        // Hybrid CRT: vcruntime is linked statically (crt-static), UCRT stays the one shipped with Windows.
+        println!("cargo:rustc-link-arg-bins=/NODEFAULTLIB:libucrt.lib");
+        println!("cargo:rustc-link-arg-bins=/DEFAULTLIB:ucrt.lib");
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            println!("cargo:rustc-link-arg-bins=/CETCOMPAT");
+        }
     }
 }

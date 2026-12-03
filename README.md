@@ -32,7 +32,9 @@ cargo clippy --release --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
-Profile release: `opt-level = "z"`, LTO, `panic = "abort"`, `strip`. Kết quả một file, không cần runtime (~220 KB).
+Profile release: `opt-level = "z"`, LTO, `panic = "abort"`, `strip`. Kết quả một file, không cần cài Visual C++ Redistributable (~251 KB; chỉ dùng UCRT có sẵn trong Windows 10/11).
+
+Gia cố exe (`.cargo/config.toml`, `build.rs`; `tests/hardening.rs` kiểm lại trên file exe): vcruntime liên kết tĩnh, Control Flow Guard, CET, import tĩnh chỉ nạp từ System32 (`/DEPENDENTLOADFLAG:0x800`), `wtsapi32` nạp trễ sau `SetDefaultDllDirectories` để DLL đặt cạnh exe (kể cả `SspiCli`) không được nạp. Biến môi trường `RUSTFLAGS` ghi đè rustflags trong config, nên đừng đặt nó khi build bản phát hành.
 CI (`.github/workflows/ci.yml`) chạy fmt, clippy, test và build trên `windows-latest`.
 
 ## Số đo (đo trên bản prototype chỉ có tray, 2026-11-29; chưa đo lại với bản đầy đủ)
@@ -48,7 +50,7 @@ Windows 11, 1 adapter được tính, mạng gần như rảnh. Đo song song 14
 
 Lưu ý: CPU bị lượng tử hóa theo tick ~15,6 ms (±0,13 ms/s trên 120 s); bản .NET còn trong giai đoạn JIT/tiering; chưa kiểm tra tải cao.
 
-Bản đầy đủ hiện tại (cửa sổ, settings, đường nhanh; 2026-12-02, khởi động thu nhỏ, 2 lần đo 140 s, cửa sổ chưa từng mở): working set ~11 MB, private bytes ~2 MB, 5–6 thread, 174–180 handle, CPU 0,13–0,26 ms/s, file ~228 KB. Lần đo này không so lại với .NET được (có một bản .NET khác đang giữ mutex nên bản .NET đo không chạy đúng), nên cột .NET ở trên vẫn là số cũ.
+Bản đầy đủ hiện tại (cửa sổ, settings, đường nhanh; 2026-12-02, khởi động thu nhỏ, 2 lần đo 140 s, cửa sổ chưa từng mở): working set ~11 MB, private bytes ~2 MB, 5–6 thread, 174–180 handle, file ~228 KB (trước khi gia cố exe). CPU đo lại ngày 2026-12-03 bằng `QueryProcessCycleTime` (quy đổi theo xung danh định) trên bản đã cài: trung bình khoảng 0,44 ms/s qua ~23 giờ chạy, một cửa sổ 60 s là 0,6 ms/s; số 0,13–0,26 ms/s ghi trước đây quá thấp vì `TotalProcessorTime` bị lượng tử hóa. So bản trước và sau khi gia cố (chạy song song, 3 cửa sổ 60 s): CPU như nhau (khoảng 1,1 ms/s cả hai lúc mới khởi động trên máy đang bận), private bytes ~1,9–2,0 MB, working set 11,1 → 11,5 MB. Lần đo 2026-12-02 không so lại với .NET được (có một bản .NET khác đang giữ mutex nên bản .NET đo không chạy đúng), nên cột .NET ở trên vẫn là số cũ.
 
 `tools/measure-vs-dotnet.ps1 -RustExe <exe Rust> -DotnetExe <exe .NET>` là script đo đã dùng (bản .NET cần mutex/settings riêng nếu đã có một bản đang chạy).
 

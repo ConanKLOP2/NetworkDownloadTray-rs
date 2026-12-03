@@ -78,7 +78,9 @@ use core::ptr::{null, null_mut};
 use render::{make_icon, write_tip};
 use tray::{nid, refresh_icon_size, tick, tray_add, State, WM_TRAY};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
@@ -226,8 +228,17 @@ fn log_path(args: impl Iterator<Item = String>) -> Option<String> {
     args.next()
 }
 
+/// Process owning `hwnd` (0 if there is none).
+unsafe fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    pid
+}
+
 fn main() {
     unsafe {
+        // Must precede the first (delay-loaded) WTS call: run-time DLL loads search System32 only.
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
         let sp: *mut State = state();
         (*sp).log = log_path(std::env::args());
         let m = CreateMutexW(
@@ -250,7 +261,11 @@ fn main() {
                 other = FindWindowW(w!("NdtRustTrayWnd").as_ptr(), null());
             }
             if !other.is_null() {
-                AllowSetForegroundWindow(ASFW_ANY);
+                // Only the process that is asked to show its window may take the foreground.
+                let pid = window_pid(other);
+                if pid != 0 {
+                    AllowSetForegroundWindow(pid);
+                }
                 PostMessageW(
                     other,
                     RegisterWindowMessageW(w!("NdtRustShowWindow").as_ptr()),
@@ -319,7 +334,33 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::log_path;
+    use super::{log_path, window_pid};
+    use core::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+
+    #[test]
+    fn foreground_grant_targets_the_window_owner() {
+        unsafe {
+            let h = CreateWindowExW(
+                0,
+                w!("STATIC").as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!h.is_null());
+            assert_eq!(window_pid(h), std::process::id());
+            DestroyWindow(h);
+            assert_eq!(window_pid(null_mut()), 0);
+        }
+    }
 
     fn args(v: &[&str]) -> impl Iterator<Item = String> {
         v.iter()
