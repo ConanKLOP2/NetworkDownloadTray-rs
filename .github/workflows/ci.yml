@@ -6,15 +6,49 @@ on:
   push:
     branches: [master]
 
+# A newer push to a pull request cancels the older run. Runs on master never cancel each other: each
+# one compares only its own push, so a cancelled code change would otherwise go unchecked.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Only documentation and the measuring script are skipped. Anything unknown, including a
+      # failed comparison, counts as code.
+      - id: diff
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            push) base=$BEFORE ;;
+            *) base= ;;
+          esac
+          code=true
+          if [ -n "$base" ] && files=$(git diff --name-only --no-renames "$base" HEAD); then
+            echo "$files"
+            grep -qvE '\.md$|^LICENSE$|^\.gitignore$|^tools/' <<<"$files" || code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  # A job skipped by its condition still reports a result, unlike a workflow skipped by `paths`.
   build:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps:

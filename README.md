@@ -43,7 +43,7 @@ cargo build --release
 Profile release: `opt-level = "z"`, LTO, `panic = "abort"`, `strip`. Kết quả một file, không cần cài Visual C++ Redistributable (~284 KB; chỉ dùng UCRT có sẵn trong Windows 10/11).
 
 Gia cố exe (`.cargo/config.toml`, `build.rs`; `tests/hardening.rs` kiểm lại trên file exe): vcruntime liên kết tĩnh, Control Flow Guard, CET, import tĩnh chỉ nạp từ System32 (`/DEPENDENTLOADFLAG:0x800`), `wtsapi32`, `dwmapi` và `uxtheme` nạp trễ sau `SetDefaultDllDirectories` để DLL đặt cạnh exe (kể cả `SspiCli`) không được nạp. Biến môi trường `RUSTFLAGS` ghi đè rustflags trong config, nên đừng đặt nó khi build bản phát hành.
-CI (`.github/workflows/ci.yml`) chạy fmt, clippy, test và build trên `windows-latest`.
+CI (`.github/workflows/ci.yml`) chạy fmt, clippy, test và build trên `windows-latest`; thay đổi chỉ gồm file `*.md`, `LICENSE`, `.gitignore` hoặc `tools/` thì job build được bỏ qua.
 
 ## Số đo (đo trên bản prototype chỉ có tray, 2026-11-29; chưa đo lại với bản đầy đủ)
 Windows 11, 1 adapter được tính, mạng gần như rảnh. Đo song song 140 s; .NET là bản Release của nhánh `perf/round3-window-memory` (khởi động thu nhỏ, đã trim bộ nhớ), chạy từ bản sao có mutex/settings riêng.
