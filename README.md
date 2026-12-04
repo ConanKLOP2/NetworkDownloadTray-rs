@@ -5,7 +5,7 @@ dưới dạng chữ số pixel trong khay hệ thống, lấy mẫu mỗi giây
 
 ## Tính năng
 - Icon khay (`Shell_NotifyIconW`) hiện tối đa 4 ký tự, kẹp ở 9999; `...` là đang đo, `-` là không có adapter. Tooltip và cửa sổ hiện giá trị đầy đủ; dòng thứ hai của tooltip là tên adapter được tính (hoặc `N included adapters`, `No included adapter`, `Network statistics unavailable`), cắt cho vừa 127 đơn vị UTF-16.
-- Màu chữ số theo theme của taskbar: vàng `#FFD237` trên nền tối (mặc định), hổ phách đậm `#7A5200` khi `HKCU...ThemesPersonalizeSystemUsesLightTheme` là DWORD 1 (chỉ đọc). Đọc lại khi có `WM_SETTINGCHANGE`, `WM_THEMECHANGED`, `TaskbarCreated`, không đọc trong tick 1 s; đổi theme thì dựng lại icon ngay, kể cả khi đang tạm dừng lấy mẫu. Chưa xử lý riêng High Contrast.
+- Màu chữ số theo theme của taskbar: vàng `#FFD237` trên nền tối (mặc định), hổ phách đậm `#7A5200` khi `HKCU\...\Themes\Personalize\SystemUsesLightTheme` là DWORD 1 (chỉ đọc). Đọc lại khi có `WM_SETTINGCHANGE`, `WM_THEMECHANGED`, `TaskbarCreated`, không đọc trong tick 1 s; đổi theme thì dựng lại icon ngay, kể cả khi đang tạm dừng lấy mẫu. Chưa xử lý riêng High Contrast.
 - Cửa sổ chẩn đoán (Win32 thuần): badge LIVE/NO ADAPTER/OFFLINE/STARTING, tốc độ lớn, danh sách adapter 9 cột (thứ tự hiển thị: Included, Name, Mode, Type, Status, Description, Reason, Received bytes, Adapter ID), lọc All/Included/Excluded, sắp xếp theo cột (có mũi tên trên header), Refresh, Copy selected. Badge, tốc độ, dòng tên adapter và số adapter được tính đổi ngay trong tick; khi không có adapter được tính, cửa sổ ghi cách Include lại (đang lọc Included thì danh sách trống, nên hướng dẫn là chọn All adapters trước).
 - Cột Name, Description, Reason giãn để lấp bề rộng danh sách. Cột bạn tự kéo giữ độ rộng đó (quy đổi theo DPI); Ctrl + dấu cộng trên bàn phím số tự co mọi cột theo nội dung và các độ rộng đó cũng được giữ. Bộ lọc, cột sắp xếp và độ rộng đã kéo được giữ khi ẩn rồi mở lại cửa sổ trong cùng một lần chạy (không ghi vào `settings.json`).
 - Kích thước mở đầu tính theo DPI của cửa sổ và nằm trong vùng làm việc (không bị taskbar che). Màn hình thấp (ví dụ 1080p ở 175–200%) thì bố cục thu gọn (ẩn phụ đề, chú thích; khối tốc độ nhỏ lại) để danh sách không co mất.
@@ -15,7 +15,7 @@ dưới dạng chữ số pixel trong khay hệ thống, lấy mẫu mỗi giây
 - Menu khay: Open (mặc định) và Exit; nhấp đúp hoặc Enter/Space trên icon (bàn phím) mở cửa sổ. Menu hiện tại vị trí neo do shell cung cấp (`NOTIFYICON_VERSION_4`), nên mở bằng bàn phím thì menu nằm cạnh icon chứ không theo con trỏ chuột. Nút X và Esc ẩn cửa sổ về khay (cửa sổ bị hủy hẳn để trả bộ nhớ); nếu danh sách lọc đang xổ thì Esc đóng nó trước. Chạy lần hai thì mở cửa sổ của instance đang chạy.
 - Khóa/ngắt phiên thì dừng lấy mẫu; mở khóa thì chạy lại và đo lại từ đầu. Ngủ/dậy chỉ đặt lại mốc đo, không dừng timer.
 - Ngay khi khởi động app lấy mẫu đầu tiên rồi mới mở cửa sổ, nên cửa sổ hiện "Measuring..." thay vì "OFFLINE" khi chưa đo.
-- Lỗi (settings hỏng hoặc không đọc/ghi được, khay từ chối icon, đọc thống kê mạng, tự khởi động) được ghi vào `%LocalAppData%NetworkDownloadTrayapp.log` (dòng có nhãn `[rust]`, dùng chung file với app .NET; mỗi loại lỗi tối đa một dòng mỗi 5 s; quá 256 KB thì đổi thành `app.log.previous`). Dòng trạng thái cuối cửa sổ báo khay đã sẵn sàng hay còn đang chờ (cập nhật theo tick khi trạng thái đổi) và báo khi settings hỏng hoặc không đọc được.
+- Lỗi (settings hỏng hoặc không đọc/ghi được, khay từ chối icon, đọc thống kê mạng, tự khởi động) được ghi vào `%LocalAppData%\NetworkDownloadTray\app.log` (dòng có nhãn `[rust]`, dùng chung file với app .NET; mỗi loại lỗi tối đa một dòng mỗi 5 s; quá 256 KB thì đổi thành `app.log.previous`). Dòng trạng thái cuối cửa sổ báo khay đã sẵn sàng hay còn đang chờ (cập nhật theo tick khi trạng thái đổi) và báo khi settings hỏng hoặc không đọc được.
 - Icon được dựng lại khi kích thước icon khay đổi (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, `WM_SETTINGCHANGE`) và khi Explorer khởi động lại (`TaskbarCreated`).
 - Cờ ẩn `--log <file>`: mỗi tick ghi một dòng (thời gian, số adapter, Mbps, chữ hiển thị).
 
@@ -34,7 +34,7 @@ dưới dạng chữ số pixel trong khay hệ thống, lấy mẫu mỗi giây
 
 ## Build và test
 ```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'   # máy này chưa đặt toolchain mặc định cho rustup
+$env:RUSTUP_TOOLCHAIN = 'stable'   # cần khi rustup chưa đặt toolchain mặc định
 cargo fmt --check
 cargo clippy --release --all-targets -- -D warnings
 cargo test
