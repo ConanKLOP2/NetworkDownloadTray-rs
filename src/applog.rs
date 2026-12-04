@@ -70,10 +70,11 @@ fn folder() -> Option<PathBuf> {
     Some(PathBuf::from(base).join("NetworkDownloadTray"))
 }
 
-// Tests never write into the user's real log.
+// Tests never write into the user's real log. One shared folder, bounded by the rotation, so runs
+// do not pile up folders in %TEMP%.
 #[cfg(test)]
 fn folder() -> Option<PathBuf> {
-    Some(std::env::temp_dir().join(format!("ndt-rs-{}-applog", std::process::id())))
+    Some(std::env::temp_dir().join("ndt-rs-test-applog"))
 }
 
 static LOG: Log = Log::new();

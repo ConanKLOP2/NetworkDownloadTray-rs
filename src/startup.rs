@@ -31,78 +31,84 @@ fn check(code: u32) -> io::Result<()> {
 
 impl StartupStore for RegistryStartupStore {
     fn read(&self) -> io::Result<Option<String>> {
-        unsafe {
-            let mut key: HKEY = null_mut();
-            match RegOpenKeyExW(HKEY_CURRENT_USER, run_key(), 0, KEY_QUERY_VALUE, &mut key) {
-                ERROR_SUCCESS => {}
-                ERROR_FILE_NOT_FOUND => return Ok(None),
-                rc => return Err(io::Error::from_raw_os_error(rc as i32)),
-            }
-            let mut typ = 0;
-            let mut len = 0u32;
-            let mut buf: Vec<u16> = Vec::new();
-            let mut rc = RegQueryValueExW(key, app_name(), null(), &mut typ, null_mut(), &mut len);
-            if rc == ERROR_SUCCESS {
-                buf.resize((len as usize).div_ceil(2), 0);
-                len = (buf.len() * 2) as u32;
-                rc = RegQueryValueExW(
-                    key,
-                    app_name(),
-                    null(),
-                    &mut typ,
-                    buf.as_mut_ptr() as *mut u8,
-                    &mut len,
-                );
-            }
-            RegCloseKey(key);
-            if rc == ERROR_FILE_NOT_FOUND {
-                return Ok(None);
-            }
-            check(rc)?;
-            if typ != REG_SZ && typ != REG_EXPAND_SZ {
-                return Ok(None);
-            }
-            buf.truncate(len as usize / 2);
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Ok(Some(String::from_utf16_lossy(&buf[..end])))
-        }
+        unsafe { read_value(run_key(), app_name()) }
     }
 
     fn write(&mut self, command: Option<&str>) -> io::Result<()> {
-        unsafe {
-            let mut key: HKEY = null_mut();
-            check(RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                run_key(),
-                0,
-                null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
-                null(),
-                &mut key,
-                null_mut(),
-            ))?;
-            let rc = match command {
-                None => match RegDeleteValueW(key, app_name()) {
-                    ERROR_FILE_NOT_FOUND => ERROR_SUCCESS,
-                    rc => rc,
-                },
-                Some(c) => {
-                    let v: Vec<u16> = c.encode_utf16().chain([0]).collect();
-                    RegSetValueExW(
-                        key,
-                        app_name(),
-                        0,
-                        REG_SZ,
-                        v.as_ptr() as *const u8,
-                        (v.len() * 2) as u32,
-                    )
-                }
-            };
-            RegCloseKey(key);
-            check(rc)
-        }
+        unsafe { write_value(run_key(), app_name(), command) }
     }
+}
+
+/// A string value under HKCU; `path` and `name` are NUL-terminated. Absent or not a string is `None`.
+unsafe fn read_value(path: *const u16, name: *const u16) -> io::Result<Option<String>> {
+    let mut key: HKEY = null_mut();
+    match RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_QUERY_VALUE, &mut key) {
+        ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND => return Ok(None),
+        rc => return Err(io::Error::from_raw_os_error(rc as i32)),
+    }
+    let mut typ = 0;
+    let mut len = 0u32;
+    let mut buf: Vec<u16> = Vec::new();
+    let mut rc = RegQueryValueExW(key, name, null(), &mut typ, null_mut(), &mut len);
+    if rc == ERROR_SUCCESS {
+        buf.resize((len as usize).div_ceil(2), 0);
+        len = (buf.len() * 2) as u32;
+        rc = RegQueryValueExW(
+            key,
+            name,
+            null(),
+            &mut typ,
+            buf.as_mut_ptr() as *mut u8,
+            &mut len,
+        );
+    }
+    RegCloseKey(key);
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    check(rc)?;
+    if typ != REG_SZ && typ != REG_EXPAND_SZ {
+        return Ok(None);
+    }
+    buf.truncate(len as usize / 2);
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(Some(String::from_utf16_lossy(&buf[..end])))
+}
+
+/// Writes (creating the key) or, for `None`, deletes a REG_SZ value under HKCU.
+unsafe fn write_value(path: *const u16, name: *const u16, command: Option<&str>) -> io::Result<()> {
+    let mut key: HKEY = null_mut();
+    check(RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        path,
+        0,
+        null(),
+        REG_OPTION_NON_VOLATILE,
+        KEY_SET_VALUE,
+        null(),
+        &mut key,
+        null_mut(),
+    ))?;
+    let rc = match command {
+        None => match RegDeleteValueW(key, name) {
+            ERROR_FILE_NOT_FOUND => ERROR_SUCCESS,
+            rc => rc,
+        },
+        Some(c) => {
+            let v: Vec<u16> = c.encode_utf16().chain([0]).collect();
+            RegSetValueExW(
+                key,
+                name,
+                0,
+                REG_SZ,
+                v.as_ptr() as *const u8,
+                (v.len() * 2) as u32,
+            )
+        }
+    };
+    RegCloseKey(key);
+    check(rc)
 }
 
 /// What the Run value (shared with the .NET app, same value name) points at.
@@ -129,7 +135,7 @@ impl WindowsStartup<RegistryStartupStore> {
 }
 
 impl<S: StartupStore> WindowsStartup<S> {
-    fn with(store: S, exe: Option<PathBuf>, exists: fn(&Path) -> bool) -> Self {
+    pub(crate) fn with(store: S, exe: Option<PathBuf>, exists: fn(&Path) -> bool) -> Self {
         WindowsStartup { store, exe, exists }
     }
 
@@ -202,6 +208,7 @@ impl<S: StartupStore> WindowsStartup<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{wide, TempKey};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -336,9 +343,69 @@ mod tests {
         assert!(s.is_enabled().is_err());
     }
 
+    // Read-only: pins the key and value name of the real store, shared with the .NET app.
     #[test]
-    fn registry_read_does_not_fail() {
-        // Read-only probe: must not panic or error whether or not the value exists.
-        let _ = RegistryStartupStore.read();
+    fn the_real_store_reads_the_shared_run_value() {
+        let text = |mut p: *const u16| {
+            let mut units = Vec::new();
+            unsafe {
+                while *p != 0 {
+                    units.push(*p);
+                    p = p.add(1);
+                }
+            }
+            String::from_utf16(&units).unwrap()
+        };
+        assert_eq!(
+            text(run_key()),
+            r"Software\Microsoft\Windows\CurrentVersion\Run"
+        );
+        assert_eq!(text(app_name()), "NetworkDownloadTray");
+        let direct = unsafe {
+            read_value(
+                wide(r"Software\Microsoft\Windows\CurrentVersion\Run").as_ptr(),
+                wide("NetworkDownloadTray").as_ptr(),
+            )
+        };
+        assert_eq!(RegistryStartupStore.read().unwrap(), direct.unwrap());
+    }
+
+    #[test]
+    fn registry_values_are_written_and_read_back_exactly() {
+        let key = TempKey::new("startup");
+        let name = wide("Value");
+        let read = || unsafe { read_value(key.path.as_ptr(), name.as_ptr()) }.unwrap();
+        let write = |c: Option<&str>| unsafe { write_value(key.path.as_ptr(), name.as_ptr(), c) };
+        assert_eq!(read(), None, "no key yet");
+        write(None).unwrap();
+        assert_eq!(read(), None, "no value yet");
+
+        let command = "\"C:\\Th\u{1b0} m\u{1ee5}c \u{1F600}\\ndt-rust-tray.exe\"";
+        write(Some(command)).unwrap();
+        assert_eq!(read().as_deref(), Some(command));
+        let expected: Vec<u8> = wide(command).iter().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(key.raw("Value"), (REG_SZ, expected));
+
+        write(None).unwrap();
+        assert_eq!(read(), None);
+        write(None).unwrap();
+    }
+
+    #[test]
+    fn registry_strings_of_other_writers_are_understood() {
+        let key = TempKey::new("startup-raw");
+        let name = wide("Value");
+        let read = || unsafe { read_value(key.path.as_ptr(), name.as_ptr()) }.unwrap();
+        let bytes = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        key.set("Value", REG_EXPAND_SZ, &bytes("%TEMP%\\a.exe\0"));
+        assert_eq!(read().as_deref(), Some("%TEMP%\\a.exe"));
+        key.set("Value", REG_SZ, &bytes("unterminated"));
+        assert_eq!(read().as_deref(), Some("unterminated"));
+        key.set("Value", REG_SZ, &bytes("first\0second\0"));
+        assert_eq!(read().as_deref(), Some("first"));
+        key.set("Value", REG_SZ, &[]);
+        assert_eq!(read().as_deref(), Some(""));
+        key.set("Value", REG_DWORD, &1u32.to_le_bytes());
+        assert_eq!(read(), None);
     }
 }

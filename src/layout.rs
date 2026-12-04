@@ -279,4 +279,112 @@ mod tests {
             assert!(p.count.w > 0);
         }
     }
+
+    fn rects(p: &Plan) -> Vec<(&'static str, Option<[i32; 4]>)> {
+        let r = |a: Area| Some([a.x, a.y, a.w, a.h]);
+        vec![
+            ("title", r(p.title)),
+            ("sub", p.sub.and_then(r)),
+            ("live", r(p.live)),
+            ("speed_panel", r(p.speed_panel)),
+            ("cap", p.cap.and_then(r)),
+            ("speed", r(p.speed)),
+            ("adapter", r(p.adapter)),
+            ("count", r(p.count)),
+            ("filter", r(p.filter)),
+            ("refresh", r(p.refresh)),
+            ("copy", r(p.copy)),
+            ("list", r(p.list)),
+            ("hint", p.hint.and_then(r)),
+            ("check_panel", r(p.check_panel)),
+            ("check 0", r(p.checks[0])),
+            ("check 1", r(p.checks[1])),
+            ("check 2", r(p.checks[2])),
+            ("path", r(p.path)),
+            ("tray", r(p.tray)),
+            ("to_tray", r(p.to_tray)),
+            ("exit", r(p.exit)),
+        ]
+    }
+
+    // Pins the design: margins of 24 (12 compact), right-aligned buttons, stacked blocks.
+    #[test]
+    fn the_full_layout_places_every_control() {
+        let want: [(&str, Option<[i32; 4]>); 21] = [
+            ("title", Some([24, 24, 828, 32])),
+            ("sub", Some([24, 58, 828, 20])),
+            ("live", Some([866, 24, 110, 28])),
+            ("speed_panel", Some([24, 86, 952, 134])),
+            ("cap", Some([34, 92, 932, 18])),
+            ("speed", Some([34, 110, 932, 64])),
+            ("adapter", Some([34, 174, 932, 40])),
+            ("count", Some([24, 230, 551, 28])),
+            ("filter", Some([589, 230, 135, 28])),
+            ("refresh", Some([730, 230, 120, 28])),
+            ("copy", Some([856, 230, 120, 28])),
+            ("list", Some([24, 264, 952, 250])),
+            ("hint", Some([24, 520, 952, 34])),
+            ("check_panel", Some([24, 558, 952, 66])),
+            ("check 0", Some([34, 566, 190, 26])),
+            ("check 1", Some([232, 566, 220, 26])),
+            ("check 2", Some([460, 566, 220, 26])),
+            ("path", Some([34, 596, 932, 20])),
+            ("tray", Some([24, 642, 672, 34])),
+            ("to_tray", Some([728, 642, 150, 34])),
+            ("exit", Some([886, 642, 90, 34])),
+        ];
+        let p = plan(1000, 700, 96, true);
+        assert!(!p.compact);
+        assert_eq!(rects(&p), want);
+        // At 200% everything doubles.
+        let doubled = want.map(|(n, r)| (n, r.map(|r| r.map(|v| v * 2))));
+        assert_eq!(rects(&plan(2000, 1400, 192, true)), doubled);
+    }
+
+    // Narrow too: the checkboxes shrink in proportion.
+    #[test]
+    fn the_compact_layout_places_every_control() {
+        let p = plan(600, 440, 96, true);
+        assert!(p.compact);
+        assert_eq!(
+            rects(&p),
+            [
+                ("title", Some([12, 12, 452, 32])),
+                ("sub", None),
+                ("live", Some([478, 12, 110, 28])),
+                ("speed_panel", Some([12, 46, 576, 70])),
+                ("cap", None),
+                ("speed", Some([22, 50, 556, 40])),
+                ("adapter", Some([22, 92, 556, 20])),
+                ("count", Some([12, 124, 175, 28])),
+                ("filter", Some([201, 124, 135, 28])),
+                ("refresh", Some([342, 124, 120, 28])),
+                ("copy", Some([468, 124, 120, 28])),
+                ("list", Some([12, 158, 576, 172])),
+                ("hint", None),
+                ("check_panel", Some([12, 334, 576, 52])),
+                ("check 0", Some([22, 338, 162, 24])),
+                ("check 1", Some([192, 338, 188, 24])),
+                ("check 2", Some([388, 338, 188, 24])),
+                ("path", Some([22, 364, 556, 18])),
+                ("tray", Some([12, 394, 296, 34])),
+                ("to_tray", Some([340, 394, 150, 34])),
+                ("exit", Some([498, 394, 90, 34])),
+            ]
+        );
+    }
+
+    #[test]
+    fn compact_starts_below_the_height_that_fits_the_full_list() {
+        assert!(!plan(1000, 590, 96, true).compact);
+        assert!(plan(1000, 589, 96, true).compact);
+    }
+
+    #[test]
+    fn logical_widths_round_to_the_nearest_unit() {
+        assert_eq!(logical(100, 144), 67);
+        assert_eq!(logical(1, 144), 1);
+        assert_eq!(logical(101, 144), 67);
+        assert_eq!(logical(333, 96), 333);
+    }
 }

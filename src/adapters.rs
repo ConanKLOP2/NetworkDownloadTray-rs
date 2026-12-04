@@ -90,7 +90,13 @@ pub unsafe fn for_each_row(mut f: impl FnMut(&Row)) -> bool {
     if GetIfTable2(&mut table) != 0 || table.is_null() {
         return false;
     }
-    let base = table as *const u8;
+    walk_table(table as *const u8, &mut f);
+    FreeMibTable(table as *const _);
+    true
+}
+
+/// Reads the rows of a `MIB_IF_TABLE2` at `base`.
+unsafe fn walk_table(base: *const u8, f: &mut impl FnMut(&Row)) {
     let n = read_unaligned(base as *const u32) as usize;
     for i in 0..n {
         let row = base.add(ROWS + i * STRIDE);
@@ -104,8 +110,6 @@ pub unsafe fn for_each_row(mut f: impl FnMut(&Row)) -> bool {
             in_octets: read_unaligned(row.add(INOCTETS_OFF) as *const u64),
         });
     }
-    FreeMibTable(table as *const _);
-    true
 }
 
 /// One adapter polled by Luid (`GetIfEntry2`).
@@ -540,5 +544,127 @@ mod tests {
             0xCD, 0xEF,
         ];
         assert_eq!(guid_string(&g), "{12345678-9ABC-DEF0-0123-456789ABCDEF}");
+    }
+
+    #[test]
+    fn every_virtual_marker_excludes_an_ethernet_adapter() {
+        // Spelled out here, not taken from MARKERS: a mistyped or dropped marker must fail.
+        for desc in [
+            "Acme Virtual NIC",
+            "WAN Miniport (IP)",
+            "Acme WFP Layer",
+            "Acme LightWeight Filter",
+            "QoS Packet Scheduler",
+            "Microsoft Network Monitor",
+            "Wi-Fi Direct Adapter",
+            "Software Loopback Interface",
+            "Bluetooth Device (Personal Area Network)",
+            "Microsoft Kernel Debug Network Adapter",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Ethernet Adapter",
+            "Hyper-V Ethernet Adapter",
+            "TAP-Windows Adapter V9",
+            "WireGuard Tunnel",
+        ] {
+            assert_eq!(
+                reason("Ethernet", desc, 6, 1, None),
+                "Virtual/filter interface (heuristic)",
+                "{desc}"
+            );
+        }
+    }
+
+    // The table is filled through the system structures, so the walker is checked against the layout
+    // the compiler derives, not against its own offsets.
+    #[test]
+    fn the_table_walker_reads_each_field_of_a_row() {
+        let size = ROWS + 2 * size_of::<MIB_IF_ROW2>();
+        let mut buf = vec![0u64; size.div_ceil(8)];
+        let base = buf.as_mut_ptr() as *mut u8;
+        let (alias, description) = (w("Ethernet 7"), w("Contoso Gigabit"));
+        unsafe {
+            (base as *mut u32).write(2);
+            let rows = base.add(ROWS) as *mut MIB_IF_ROW2;
+            let r = &mut *rows;
+            r.InterfaceLuid.Value = 0x0006_0080_0100_0000;
+            r.InterfaceIndex = 17;
+            r.InterfaceGuid.data1 = 0x12345678;
+            r.InterfaceGuid.data2 = 0x9ABC;
+            r.InterfaceGuid.data3 = 0xDEF0;
+            r.InterfaceGuid.data4 = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+            r.Alias[..alias.len()].copy_from_slice(&alias);
+            r.Description[..description.len()].copy_from_slice(&description);
+            r.Mtu = 1500;
+            r.Type = 71;
+            r.TunnelType = 3;
+            r.OperStatus = 5;
+            r.AdminStatus = 2;
+            r.MediaConnectState = 1;
+            r.ReceiveLinkSpeed = 999;
+            r.InOctets = 0x1122_3344_5566_7788;
+            r.InUcastPkts = 42;
+            r.OutOctets = 43;
+            let second = &mut *rows.add(1);
+            // No terminator anywhere: the strings must stop at their bound.
+            second.Alias.fill(b'a' as u16);
+            second.Description.fill(b'd' as u16);
+            second.InOctets = 7;
+        }
+        let mut seen = Vec::new();
+        unsafe {
+            walk_table(base, &mut |r| {
+                seen.push((
+                    r.luid,
+                    guid_string(&r.guid),
+                    String::from_utf16_lossy(r.name),
+                    String::from_utf16_lossy(r.desc),
+                    (r.typ, r.status, r.in_octets),
+                ));
+            });
+        }
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0],
+            (
+                0x0006_0080_0100_0000,
+                "{12345678-9ABC-DEF0-0123-456789ABCDEF}".to_string(),
+                "Ethernet 7".to_string(),
+                "Contoso Gigabit".to_string(),
+                (71, 5, 0x1122_3344_5566_7788)
+            )
+        );
+        assert_eq!(seen[1].2, "a".repeat(256));
+        assert_eq!(seen[1].3, "d".repeat(256));
+        assert_eq!(seen[1].4, (0, 0, 7));
+    }
+
+    #[test]
+    fn a_polled_adapter_is_the_one_the_table_listed() {
+        let mut native = SystemNative::new();
+        let mut rows = Vec::new();
+        assert!(native.full(|r| rows.push((r.luid, r.guid, r.typ))));
+        // The software loopback is always there.
+        assert!(rows.iter().any(|r| r.2 == 24));
+        for (luid, guid, typ) in rows {
+            // An adapter may vanish between the two calls, but never the loopback.
+            match native.entry(luid) {
+                Some(e) => assert_eq!(e.guid, guid),
+                None => assert_ne!(typ, 24),
+            }
+        }
+        assert!(native.entry(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn interface_changes_bump_the_generation_and_the_watch_can_be_cancelled() {
+        let native = SystemNative::new();
+        let before = native.generation();
+        unsafe { on_interface_change(null(), null(), 0) };
+        assert_ne!(native.generation(), before);
+        watch_changes();
+        assert!(!NOTIFY_HANDLE.load(Ordering::Acquire).is_null());
+        unwatch_changes();
+        assert!(NOTIFY_HANDLE.load(Ordering::Acquire).is_null());
+        unwatch_changes();
     }
 }

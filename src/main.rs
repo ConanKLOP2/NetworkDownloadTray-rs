@@ -69,6 +69,8 @@ mod settings;
 mod sha256;
 mod skin;
 mod startup;
+#[cfg(test)]
+mod test_support;
 mod theme;
 mod tracker;
 mod tray;
@@ -161,6 +163,51 @@ unsafe fn sample_now(hwnd: HWND) {
     window::on_tick();
 }
 
+/// What the tray window does with the 1 s timer after a session or power message.
+#[derive(Debug, PartialEq, Eq)]
+enum Timer {
+    Keep,
+    Stop,
+    Restart,
+}
+
+/// `WM_WTSSESSION_CHANGE` with the event in `wp`.
+fn session_change(s: &mut State, wp: WPARAM) -> Timer {
+    if WTS_DISCONNECT.contains(&wp) {
+        s.disconnect();
+        Timer::Stop
+    } else if wp == WTS_LOCK {
+        s.lock();
+        Timer::Stop
+    } else if WTS_CONNECT.contains(&wp) && s.connect() || wp == WTS_UNLOCK && s.unlock() {
+        Timer::Restart
+    } else {
+        Timer::Keep
+    }
+}
+
+/// `WM_POWERBROADCAST` with the event in `wp`.
+fn power_event(s: &mut State, wp: WPARAM) -> Timer {
+    if wp == PBT_APMSUSPEND as usize {
+        s.suspend();
+        Timer::Keep
+    } else if PBT_RESUME.contains(&wp) && s.resume() {
+        Timer::Restart
+    } else {
+        Timer::Keep
+    }
+}
+
+unsafe fn apply_timer(hwnd: HWND, timer: Timer) {
+    match timer {
+        Timer::Keep => {}
+        Timer::Stop => {
+            KillTimer(hwnd, TIMER_ID);
+        }
+        Timer::Restart => sample_now(hwnd),
+    }
+}
+
 // No `&mut State` is bound across calls here: window code (CreateWindow, MessageBox, TrackPopupMenu...)
 // re-enters this procedure, so each arm re-fetches the state in a short scope.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -188,25 +235,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_WTSSESSION_CHANGE => {
-            if WTS_DISCONNECT.contains(&wp) {
-                state().disconnect();
-                KillTimer(hwnd, TIMER_ID);
-            } else if wp == WTS_LOCK {
-                state().lock();
-                KillTimer(hwnd, TIMER_ID);
-            } else if WTS_CONNECT.contains(&wp) && state().connect()
-                || wp == WTS_UNLOCK && state().unlock()
-            {
-                sample_now(hwnd);
-            }
+            let timer = session_change(state(), wp);
+            apply_timer(hwnd, timer);
             0
         }
         WM_POWERBROADCAST => {
-            if wp == PBT_APMSUSPEND as usize {
-                state().suspend();
-            } else if PBT_RESUME.contains(&wp) && state().resume() {
-                sample_now(hwnd);
-            }
+            let timer = power_event(state(), wp);
+            apply_timer(hwnd, timer);
             1
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -259,45 +294,58 @@ unsafe fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
+/// Creates the single-instance mutex, which stays open for the life of the process. `Some(true)` for the
+/// first instance, `None` when the mutex cannot be created at all.
+unsafe fn claim_instance(name: *const u16) -> Option<bool> {
+    if CreateMutexW(null(), 0, name).is_null() {
+        return None;
+    }
+    Some(GetLastError() != ERROR_ALREADY_EXISTS)
+}
+
+/// Second launch: ask the running instance to show its window.
+unsafe fn show_running_instance(class: *const u16) {
+    // The first instance may still be between CreateMutexW and CreateWindowExW.
+    let mut other = FindWindowW(class, null());
+    for _ in 0..40 {
+        if !other.is_null() {
+            break;
+        }
+        Sleep(50);
+        other = FindWindowW(class, null());
+    }
+    if !other.is_null() {
+        // Only the process that is asked to show its window may take the foreground.
+        let pid = window_pid(other);
+        if pid != 0 {
+            AllowSetForegroundWindow(pid);
+        }
+        PostMessageW(
+            other,
+            RegisterWindowMessageW(w!("NdtRustShowWindow").as_ptr()),
+            0,
+            0,
+        );
+    }
+}
+
+fn opens_window_at_start(settings: &settings::Settings) -> bool {
+    !settings.start_minimized_to_tray
+}
+
 fn main() {
     unsafe {
         // Must precede the first (delay-loaded) WTS call: run-time DLL loads search System32 only.
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
         let sp: *mut State = state();
         (*sp).log = log_path(std::env::args());
-        let m = CreateMutexW(
-            null(),
-            0,
-            w!("Local\\NetworkDownloadTrayRustProto").as_ptr(),
-        );
-        if m.is_null() {
-            return;
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Second launch: ask the running instance to show its window.
-            // The first instance may still be between CreateMutexW and CreateWindowExW.
-            let mut other = FindWindowW(w!("NdtRustTrayWnd").as_ptr(), null());
-            for _ in 0..40 {
-                if !other.is_null() {
-                    break;
-                }
-                Sleep(50);
-                other = FindWindowW(w!("NdtRustTrayWnd").as_ptr(), null());
+        match claim_instance(w!("Local\\NetworkDownloadTrayRustProto").as_ptr()) {
+            None => return,
+            Some(false) => {
+                show_running_instance(w!("NdtRustTrayWnd").as_ptr());
+                return;
             }
-            if !other.is_null() {
-                // Only the process that is asked to show its window may take the foreground.
-                let pid = window_pid(other);
-                if pid != 0 {
-                    AllowSetForegroundWindow(pid);
-                }
-                PostMessageW(
-                    other,
-                    RegisterWindowMessageW(w!("NdtRustShowWindow").as_ptr()),
-                    0,
-                    0,
-                );
-            }
-            return;
+            Some(true) => {}
         }
         SetProcessDpiAwarenessContext(-4isize as _);
         let mut f = 0i64;
@@ -352,8 +400,8 @@ fn main() {
         adapters::watch_changes();
         // Sample before the window can show, so it never paints a state that was never measured.
         sample_now((*sp).hwnd);
-        let start_hidden = (*sp).settings.start_minimized_to_tray;
-        if !start_hidden {
+        let open = opens_window_at_start(&(*sp).settings);
+        if open {
             window::show();
         }
         let mut msg: MSG = zeroed();
@@ -368,9 +416,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{log_path, window_pid};
-    use core::ptr::{null, null_mut};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging as win;
 
     #[test]
     fn foreground_grant_targets_the_window_owner() {
@@ -418,5 +465,128 @@ mod tests {
         );
         assert_eq!(log_path(args(&["x.exe"])), None);
         assert_eq!(log_path(args(&["x.exe", "--log"])), None);
+    }
+
+    fn started() -> State {
+        let mut s = State::new();
+        s.started = true;
+        s
+    }
+
+    // The event numbers come from the Windows headers, not from the constants under test.
+    #[test]
+    fn session_messages_stop_and_restart_the_timer() {
+        let mut s = started();
+        let mut send = |event: u32| {
+            let timer = session_change(&mut s, event as WPARAM);
+            (timer, s.locked, s.disconnected)
+        };
+        assert_eq!(send(win::WTS_SESSION_LOCK), (Timer::Stop, true, false));
+        assert_eq!(
+            send(win::WTS_SESSION_UNLOCK),
+            (Timer::Restart, false, false)
+        );
+        for (off, on) in [
+            (win::WTS_CONSOLE_DISCONNECT, win::WTS_CONSOLE_CONNECT),
+            (win::WTS_REMOTE_DISCONNECT, win::WTS_REMOTE_CONNECT),
+        ] {
+            assert_eq!(send(off), (Timer::Stop, false, true), "{off}");
+            assert_eq!(send(on), (Timer::Restart, false, false), "{on}");
+        }
+        send(win::WTS_SESSION_LOCK);
+        send(win::WTS_CONSOLE_DISCONNECT);
+        assert_eq!(send(win::WTS_CONSOLE_CONNECT), (Timer::Keep, true, false));
+        send(win::WTS_REMOTE_DISCONNECT);
+        assert_eq!(send(win::WTS_SESSION_UNLOCK), (Timer::Keep, false, true));
+        assert_eq!(
+            send(win::WTS_REMOTE_CONNECT),
+            (Timer::Restart, false, false)
+        );
+        for other in [
+            win::WTS_SESSION_LOGON,
+            win::WTS_SESSION_LOGOFF,
+            win::WTS_SESSION_REMOTE_CONTROL,
+        ] {
+            assert_eq!(send(other), (Timer::Keep, false, false), "{other}");
+        }
+    }
+
+    #[test]
+    fn power_messages_never_stop_the_timer() {
+        let mut s = started();
+        let suspend = win::PBT_APMSUSPEND as WPARAM;
+        assert_eq!(power_event(&mut s, suspend), Timer::Keep);
+        assert!(!s.paused(), "the wake notification is not guaranteed");
+        let wakes = [
+            win::PBT_APMRESUMEAUTOMATIC,
+            win::PBT_APMRESUMESUSPEND,
+            win::PBT_APMRESUMECRITICAL,
+        ];
+        for wake in wakes {
+            let timer = power_event(&mut s, wake as WPARAM);
+            assert_eq!(timer, Timer::Restart, "{wake}");
+        }
+        let other = win::PBT_APMPOWERSTATUSCHANGE as WPARAM;
+        assert_eq!(power_event(&mut s, other), Timer::Keep);
+        s.lock();
+        for wake in wakes {
+            assert_eq!(power_event(&mut s, wake as WPARAM), Timer::Keep, "{wake}");
+        }
+    }
+
+    fn unique(prefix: &str) -> Vec<u16> {
+        test_support::wide(&format!("{prefix}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn only_the_first_claim_of_the_instance_mutex_is_first() {
+        // Never the name of the real app.
+        let name = unique("Local\\NdtRustTest-instance");
+        unsafe {
+            assert_eq!(claim_instance(name.as_ptr()), Some(true));
+            assert_eq!(claim_instance(name.as_ptr()), Some(false));
+        }
+    }
+
+    #[test]
+    fn a_second_launch_asks_the_running_window_to_show() {
+        let class = unique("NdtRustTestWnd");
+        unsafe {
+            let mut wc: WNDCLASSEXW = zeroed();
+            wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.hInstance = GetModuleHandleW(null());
+            wc.lpszClassName = class.as_ptr();
+            assert_ne!(RegisterClassExW(&wc), 0);
+            let h = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                wc.hInstance,
+                null(),
+            );
+            assert!(!h.is_null());
+            show_running_instance(class.as_ptr());
+            let show = RegisterWindowMessageW(w!("NdtRustShowWindow").as_ptr());
+            let mut msg: MSG = zeroed();
+            assert_ne!(PeekMessageW(&mut msg, h, show, show, PM_REMOVE), 0);
+            DestroyWindow(h);
+            UnregisterClassW(class.as_ptr(), wc.hInstance);
+        }
+    }
+
+    #[test]
+    fn the_window_opens_at_start_unless_minimized_to_tray() {
+        let mut s = settings::Settings::new();
+        assert!(opens_window_at_start(&s));
+        s.start_minimized_to_tray = true;
+        assert!(!opens_window_at_start(&s));
     }
 }

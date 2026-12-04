@@ -399,8 +399,43 @@ impl Parser<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// Held by every test that makes `load` set `LOAD_FAILED` or `LOAD_CORRUPT`; both start and end clear.
+    pub(crate) struct Flags {
+        _turn: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Flags {
+        pub(crate) fn lock() -> Flags {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let turn = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Flags::clear();
+            Flags { _turn: turn }
+        }
+
+        pub(crate) fn clear() {
+            LOAD_FAILED.store(false, Relaxed);
+            LOAD_CORRUPT.store(false, Relaxed);
+        }
+    }
+
+    impl Drop for Flags {
+        fn drop(&mut self) {
+            Flags::clear();
+        }
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
 
     const ID: &str = "{12345678-9ABC-DEF0-0123-456789ABCDEF}";
 
@@ -509,6 +544,7 @@ mod tests {
 
     #[test]
     fn corrupt_file_is_backed_up_and_defaults_returned() {
+        let _flags = Flags::lock();
         let dir = temp_dir("corrupt");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -519,6 +555,7 @@ mod tests {
             std::fs::read_to_string(dir.join("settings.json.corrupt")).unwrap(),
             "{ not json"
         );
+        assert!(LOAD_CORRUPT.load(Relaxed) && !LOAD_FAILED.load(Relaxed));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -541,5 +578,155 @@ mod tests {
     fn default_path_is_under_appdata() {
         let p = SettingsService::default_path();
         assert!(p.ends_with(Path::new("NetworkDownloadTray").join("settings.json")));
+    }
+
+    #[test]
+    fn a_failed_corrupt_backup_is_still_reported_and_leaves_the_file() {
+        let _flags = Flags::lock();
+        let dir = temp_dir("nobackup");
+        // A folder where the backup should go makes the copy fail.
+        std::fs::create_dir_all(dir.join("settings.json.corrupt")).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        assert_eq!(SettingsService::new(path.clone()).load(), Settings::new());
+        assert!(LOAD_CORRUPT.load(Relaxed));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_utf8_bom_file_loads_from_disk() {
+        let _flags = Flags::lock();
+        let dir = temp_dir("bom");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend(serialize(&sample()).bytes());
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(SettingsService::new(path).load(), sample());
+        assert!(!LOAD_CORRUPT.load(Relaxed));
+        assert_eq!(file_names(&dir), ["settings.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_characters_in_keys_are_escaped_and_round_trip() {
+        let mut s = Settings::new();
+        s.adapter_overrides
+            .insert("a\u{1}b\tc\rd\ne\u{1f}".into(), true);
+        let json = serialize(&s);
+        assert!(
+            json.contains(r#""a\u0001b\tc\rd\ne\u001F": true"#),
+            "{json}"
+        );
+        assert_eq!(parse(&json), Some(s));
+    }
+
+    // A second name for the old file keeps the old bytes only if the save replaced the file instead of
+    // rewriting it in place.
+    #[test]
+    fn saving_replaces_the_file_instead_of_rewriting_it() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("settings.json");
+        let svc = SettingsService::new(path.clone());
+        svc.save(&sample()).unwrap();
+        std::fs::hard_link(&path, dir.join("old.json")).unwrap();
+        svc.save(&Settings::new()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("old.json")).unwrap(),
+            serialize(&sample())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            serialize(&Settings::new())
+        );
+        assert_eq!(file_names(&dir), ["old.json", "settings.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_replace_keeps_the_old_file_and_removes_the_temp_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("locked");
+        let path = dir.join("settings.json");
+        let svc = SettingsService::new(path.clone());
+        svc.save(&sample()).unwrap();
+        // Shared for reading and writing but not deleting: the file could be rewritten, not replaced.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&path)
+            .unwrap();
+        assert!(svc.save(&Settings::new()).is_err());
+        assert_eq!(file_names(&dir), ["settings.json"]);
+        drop(holder);
+        assert_eq!(svc.load(), sample());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn with_unknown(value: &str) -> Option<Settings> {
+        parse(&format!(r#"{{"Future":{value},"ShowDiagnostics":false}}"#))
+    }
+
+    #[test]
+    fn unknown_fields_of_every_json_kind_are_skipped() {
+        for ok in [
+            "true",
+            "false",
+            "null",
+            "[true,false,null]",
+            r#"{"a":true,"b":false,"c":null}"#,
+            "0",
+            "-0",
+            "10",
+            "0.5",
+            "-12.25",
+            "1e5",
+            "1E+5",
+            "2.5e-3",
+            "[0,1]",
+        ] {
+            let s = with_unknown(ok).unwrap_or_else(|| panic!("{ok}"));
+            assert!(!s.show_diagnostics, "{ok}");
+        }
+        for bad in [
+            "-", "+1", ".5", "1.", "1.e2", "1e", "1e+", "00", "-01", "tru", "[1 2]",
+        ] {
+            assert!(with_unknown(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_depth_limit_counts_nesting_not_siblings() {
+        let many = vec![r#"{},[],{"a":1},[1]"#; 40].join(",");
+        assert!(with_unknown(&format!("[{many}]")).is_some());
+        // The root object is level 1.
+        for (open, close) in [("[", "]"), (r#"{"a":"#, "}")] {
+            let nested = |n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+            assert!(with_unknown(&nested(63)).is_some(), "{open}");
+            assert!(with_unknown(&nested(64)).is_none(), "{open}");
+        }
+    }
+
+    #[test]
+    fn string_escapes_and_control_characters_follow_json() {
+        let key = |k: &str| {
+            parse(&format!(r#"{{"AdapterOverrides":{{"{k}":true}}}}"#))
+                .map(|s| s.adapter_overrides.into_keys().next().unwrap())
+        };
+        assert_eq!(key(r#"\b\f\/\\\""#).as_deref(), Some("\u{8}\u{c}/\\\""));
+        for (escaped, want) in [
+            (r"\ud800\udc00", "\u{10000}"),
+            (r"\ud83d\ude00", "\u{1F600}"),
+            (r"\udbff\udfff", "\u{10FFFF}"),
+            (r"\ud800x", "\u{FFFD}x"),
+        ] {
+            assert_eq!(key(escaped).as_deref(), Some(want), "{escaped}");
+        }
+        assert_eq!(key(r"\ud800\u0041"), None);
+        for raw in ["\u{0}", "\u{1}", "\n", "\u{1f}"] {
+            assert_eq!(key(raw), None, "{raw:?}");
+        }
+        assert_eq!(key(" ").as_deref(), Some(" "));
     }
 }

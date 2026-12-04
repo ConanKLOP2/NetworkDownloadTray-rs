@@ -7,7 +7,7 @@ use crate::layout::{fit_columns, initial_rect, logical, plan, Area, COLS, COLUMN
 use crate::model::*;
 use crate::settings::{Settings, SettingsService};
 use crate::skin;
-use crate::startup::{Registration, WindowsStartup};
+use crate::startup::{Registration, StartupStore, WindowsStartup};
 use crate::{dark, state, theme};
 use core::ffi::c_void;
 use core::mem::{size_of, zeroed};
@@ -1051,76 +1051,99 @@ pub unsafe fn on_tick() {
     let included = state().included;
     let due = {
         let u = ui();
-        u.ticks += 1;
-        // The list and its count follow an adapter that came or went in the same tick as the speed.
-        if u.seen_included != included {
-            u.seen_included = included;
-            u.ticks = LIST_REFRESH_TICKS;
-        }
-        u.ticks >= LIST_REFRESH_TICKS && !u.menu_open
+        list_due(u, included)
     };
     if due {
         refresh_list();
     }
 }
 
+/// Counts one tick and says whether the list should be read again.
+fn list_due(u: &mut Ui, included: usize) -> bool {
+    u.ticks += 1;
+    // The list and its count follow an adapter that came or went in the same tick as the speed.
+    if u.seen_included != included {
+        u.seen_included = included;
+        u.ticks = LIST_REFRESH_TICKS;
+    }
+    u.ticks >= LIST_REFRESH_TICKS && !u.menu_open
+}
+
 // ---- settings ----
+
+/// Writes `ns` unless the file could not be read at startup; the error is the text to show.
+fn try_save(ns: &Settings, service: &SettingsService) -> Result<(), String> {
+    if crate::settings::LOAD_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("The existing settings file could not be read at startup, so changes are not saved to avoid overwriting it. Close other programs using it and restart the app.".to_string());
+    }
+    service.save(ns).map_err(|e| {
+        applog::error("Save settings", &e);
+        e.to_string()
+    })
+}
 
 /// Saves `ns`; on failure tells the user and leaves the in-memory settings untouched.
 unsafe fn save(ns: &Settings) -> bool {
-    if crate::settings::LOAD_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
-        msgbox(
-            "The existing settings file could not be read at startup, so changes are not saved to avoid overwriting it. Close other programs using it and restart the app.",
-            "Could not save settings",
-        );
-        return false;
-    }
-    match SettingsService::new(SettingsService::default_path()).save(ns) {
+    match try_save(ns, &SettingsService::new(SettingsService::default_path())) {
         Ok(()) => true,
-        Err(e) => {
-            applog::error("Save settings", &e);
-            msgbox(&e.to_string(), "Could not save settings");
+        Err(message) => {
+            msgbox(&message, "Could not save settings");
             false
         }
     }
 }
 
+/// `settings` with the override of adapter `id` set to `mode`, once `save` has accepted them.
+fn changed_override(
+    mut settings: Settings,
+    id: String,
+    mode: Mode,
+    save: impl FnOnce(&Settings) -> bool,
+) -> Option<Settings> {
+    match mode {
+        Mode::Include => settings.adapter_overrides.insert(id, true),
+        Mode::Exclude => settings.adapter_overrides.insert(id, false),
+        Mode::Automatic => settings.adapter_overrides.remove(&id),
+    };
+    save(&settings).then_some(settings)
+}
+
 unsafe fn set_override(mode: Mode) {
     let Some(id) = selected_id() else { return };
-    let mut ns = state().settings.clone();
-    match mode {
-        Mode::Include => ns.adapter_overrides.insert(id, true),
-        Mode::Exclude => ns.adapter_overrides.insert(id, false),
-        Mode::Automatic => ns.adapter_overrides.remove(&id),
-    };
-    if !save(&ns) {
+    let current = state().settings.clone();
+    let Some(ns) = changed_override(current, id, mode, |ns| unsafe { save(ns) }) else {
         return;
-    }
+    };
     state().apply_settings(ns);
     refresh_list();
 }
 
-unsafe fn on_flag_changed(id: i32) {
-    let on = checked(id);
-    let mut ns = state().settings.clone();
+/// Outcome of a checkbox click.
+enum FlagChange {
+    Saved(Settings),
+    /// The file was not written; a changed Run value has been put back, unless that failed too.
+    NotSaved(Option<std::io::Error>),
+    ReadStartupFailed(std::io::Error),
+    ChangeStartupFailed(std::io::Error),
+}
+
+/// Applies checkbox `id`: for Start with Windows the Run value first, then the file.
+fn change_flag<S: StartupStore>(
+    id: i32,
+    on: bool,
+    mut ns: Settings,
+    startup: &mut WindowsStartup<S>,
+    save: impl FnOnce(&Settings) -> bool,
+) -> FlagChange {
     let mut startup_before: Option<Option<String>> = None;
     match id {
         ID_AUTO => {
-            let mut startup = WindowsStartup::system();
             match startup.registered_command() {
                 Ok(c) => startup_before = Some(c),
-                Err(e) => {
-                    applog::error("Read Windows startup", &e);
-                    msgbox(&e.to_string(), "Could not read Windows startup");
-                    update_startup();
-                    return;
-                }
+                Err(e) => return FlagChange::ReadStartupFailed(e),
             }
             if let Err(e) = startup.set_enabled(on) {
-                applog::error("Change Windows startup", &e);
-                msgbox(&e.to_string(), "Could not change Windows startup");
-                update_startup();
-                return;
+                return FlagChange::ChangeStartupFailed(e);
             }
             ns.auto_start_with_windows = startup.is_enabled().unwrap_or(on);
         }
@@ -1128,22 +1151,44 @@ unsafe fn on_flag_changed(id: i32) {
         _ => ns.show_diagnostics = on,
     }
     if save(&ns) {
-        state().settings = ns;
+        FlagChange::Saved(ns)
     } else {
-        let prev = {
-            let s = &state().settings;
-            match id {
-                ID_AUTO => s.auto_start_with_windows,
-                ID_MIN => s.start_minimized_to_tray,
-                _ => s.show_diagnostics,
-            }
-        };
-        set_check(id, prev);
-        if let Some(before) = startup_before {
-            if let Err(e) = WindowsStartup::system().restore(before) {
+        FlagChange::NotSaved(startup_before.and_then(|before| startup.restore(before).err()))
+    }
+}
+
+unsafe fn on_flag_changed(id: i32) {
+    let on = checked(id);
+    let current = state().settings.clone();
+    let mut startup = WindowsStartup::system();
+    match change_flag(id, on, current, &mut startup, |ns| unsafe { save(ns) }) {
+        FlagChange::Saved(ns) => state().settings = ns,
+        FlagChange::NotSaved(restore_error) => {
+            let prev = {
+                let s = &state().settings;
+                match id {
+                    ID_AUTO => s.auto_start_with_windows,
+                    ID_MIN => s.start_minimized_to_tray,
+                    _ => s.show_diagnostics,
+                }
+            };
+            set_check(id, prev);
+            if let Some(e) = restore_error {
                 applog::error("Restore Windows startup", &e);
                 msgbox(&e.to_string(), "Could not restore Windows startup");
             }
+        }
+        FlagChange::ReadStartupFailed(e) => {
+            applog::error("Read Windows startup", &e);
+            msgbox(&e.to_string(), "Could not read Windows startup");
+            update_startup();
+            return;
+        }
+        FlagChange::ChangeStartupFailed(e) => {
+            applog::error("Change Windows startup", &e);
+            msgbox(&e.to_string(), "Could not change Windows startup");
+            update_startup();
+            return;
         }
     }
     update_startup();
@@ -1499,10 +1544,384 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::tests::Flags;
+    use crate::settings::LOAD_FAILED;
+    use std::cell::RefCell;
+    use std::io;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// Tests that touch the window globals (`UI`, `SESSION`, `STATE`) take turns.
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A never-shown window standing in for the diagnostics window; the globals start and end closed.
+    struct Host {
+        hwnd: HWND,
+        _turn: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Host {
+        unsafe fn new() -> Host {
+            let turn = turn();
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            InitCommonControlsEx(&icc);
+            let hwnd = CreateWindowExW(
+                0,
+                w!("STATIC").as_ptr(),
+                null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            *ui() = Ui::new();
+            ui().hwnd = hwnd;
+            Host { hwnd, _turn: turn }
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.hwnd) };
+            *ui() = Ui::new();
+            state().settings = Settings::new();
+        }
+    }
+
+    // Reads (never writes) the real Run value for the Start with Windows box.
+    #[test]
+    fn every_control_id_is_created_exactly_once() {
+        unsafe {
+            let host = Host::new();
+            state().settings.start_minimized_to_tray = true;
+            state().settings.show_diagnostics = false;
+            create_controls(host.hwnd);
+            let mut ids = Vec::new();
+            let mut child = GetWindow(host.hwnd, GW_CHILD);
+            while !child.is_null() {
+                ids.push(GetDlgCtrlID(child));
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, (FIRST_ID..=LAST_ID).collect::<Vec<_>>());
+            assert!(checked(ID_MIN));
+            assert!(!checked(ID_DIAG));
+        }
+    }
+
+    fn adapter(name: &str, included: bool) -> Entry {
+        Entry {
+            id: format!("{{{name}}}"),
+            name: name.into(),
+            desc: format!("{name} adapter"),
+            typ: 6,
+            status: 1,
+            in_octets: 0,
+            included,
+            mode: Mode::Automatic,
+            reason: "",
+        }
+    }
 
     #[test]
-    fn control_ids_are_contiguous_and_unique() {
-        assert_eq!((LAST_ID - FIRST_ID + 1) as usize, 21);
+    fn the_selected_adapter_stays_selected_when_the_rows_move() {
+        unsafe {
+            let host = Host::new();
+            let list = ctl(
+                host.hwnd,
+                ID_LIST,
+                w!("SysListView32"),
+                w!(""),
+                LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL,
+                0,
+            );
+            assert!(!list.is_null());
+            ui().entries = vec![adapter("a", true), adapter("b", false), adapter("c", true)];
+            apply_view_keeping(None);
+            assert_eq!(selected_id(), None);
+            select_row(list, Some(1));
+            assert_eq!(selected_id().as_deref(), Some("{b}"));
+            let selection = || (selected_row(list), selected_id());
+            let b_at = |row| (row, Some("{b}".to_string()));
+
+            // A new snapshot in another order, as after a refresh.
+            let sel = selected_id();
+            ui().entries = vec![adapter("c", true), adapter("a", true), adapter("b", false)];
+            apply_view_keeping(sel);
+            assert_eq!(selection(), b_at(2));
+
+            ui().sort = Some(Sort { col: 1, asc: true });
+            apply_view();
+            assert_eq!(selection(), b_at(1));
+
+            ui().filter = Filter::Included;
+            apply_view();
+            assert_eq!(selected_id(), None, "the row left the view");
+            assert_eq!(SendMessageW(list, LVM_GETITEMCOUNT, 0, 0), 2);
+        }
+    }
+
+    #[test]
+    fn list_text_is_cut_to_the_buffer_the_list_view_offers() {
+        let _turn = turn();
+        ui().entries = vec![adapter("Ethernet", true)];
+        ui().view = vec![0];
+        let ask = |row: i32, room: i32| {
+            let mut buf = [0xFFFFu16; 16];
+            unsafe {
+                let mut di: NMLVDISPINFOW = zeroed();
+                di.hdr.idFrom = ID_LIST as usize;
+                di.hdr.code = LVN_GETDISPINFOW;
+                di.item.mask = LVIF_TEXT;
+                di.item.iItem = row;
+                di.item.iSubItem = 1;
+                di.item.pszText = buf.as_mut_ptr();
+                di.item.cchTextMax = room;
+                notify(&mut di as *mut _ as LPARAM);
+            }
+            buf
+        };
+        let expect = |text: &str| {
+            let mut buf = [0xFFFFu16; 16];
+            let w = wide(text);
+            buf[..w.len()].copy_from_slice(&w);
+            buf
+        };
+        assert_eq!(ask(0, 4), expect("Eth"));
+        assert_eq!(ask(0, 9), expect("Ethernet"));
+        assert_eq!(ask(0, 16), expect("Ethernet"));
+        assert_eq!(ask(0, 1), expect(""));
+        assert_eq!(ask(0, 0), [0xFFFF; 16]);
+        assert_eq!(ask(7, 16), [0xFFFF; 16], "no such row");
+        *ui() = Ui::new();
+    }
+
+    #[test]
+    fn the_list_is_read_every_fifth_tick_or_when_the_count_changes() {
+        let mut u = Ui::new();
+        for tick in 1..LIST_REFRESH_TICKS {
+            assert!(!list_due(&mut u, 0), "{tick}");
+        }
+        assert!(list_due(&mut u, 0));
+        u.ticks = 0;
+        assert!(list_due(&mut u, 1), "an adapter came");
+        u.ticks = 0;
+        assert!(!list_due(&mut u, 1));
+        u.menu_open = true;
+        assert!(!list_due(&mut u, 2), "never under an open menu");
+        u.menu_open = false;
+        assert!(list_due(&mut u, 2), "but right after it closes");
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ndt-rs-{}-window-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn settings_that_could_not_be_read_are_never_overwritten() {
+        let _flags = Flags::lock();
+        let dir = temp_dir("unreadable");
+        // Reading a folder fails with something other than "not found".
+        let loaded = SettingsService::new(dir.clone()).load();
+        assert_eq!(loaded, Settings::new());
+        assert!(LOAD_FAILED.load(Relaxed));
+        assert_eq!(
+            settings_problem(),
+            Some("Settings unreadable (see app.log)")
+        );
+        let target = dir.join("settings.json");
+        std::fs::write(&target, "keep me").unwrap();
+        let service = SettingsService::new(target.clone());
+        let refused = try_save(&loaded, &service).unwrap_err();
+        assert!(refused.contains("not saved"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+
+        Flags::clear();
+        SettingsService::new(dir.join("absent.json")).load();
+        assert!(!LOAD_FAILED.load(Relaxed), "a missing file is fine");
+        assert_eq!(settings_problem(), None);
+        try_save(&loaded, &service).unwrap();
+        assert_eq!(service.load(), loaded);
+        // A plain write error is reported too.
+        assert!(try_save(&loaded, &SettingsService::new(dir.clone())).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_settings_are_announced_but_can_be_saved_over() {
+        let _flags = Flags::lock();
+        let dir = temp_dir("corrupt");
+        let target = dir.join("settings.json");
+        std::fs::write(&target, "{").unwrap();
+        let service = SettingsService::new(target);
+        let loaded = service.load();
+        assert_eq!(
+            settings_problem(),
+            Some("Settings were corrupt: defaults loaded")
+        );
+        try_save(&loaded, &service).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_exclude_and_automatic_change_that_adapter_only() {
+        let mut base = Settings::new();
+        base.adapter_overrides.insert("{other}".into(), false);
+        let apply = |s: &Settings, mode| {
+            let mut saved = None;
+            let out = changed_override(s.clone(), "{id}".into(), mode, |ns| {
+                saved = Some(ns.clone());
+                true
+            });
+            assert_eq!(out, saved, "what is installed is what was saved");
+            out.unwrap()
+        };
+        let included = apply(&base, Mode::Include);
+        assert_eq!(included.adapter_overrides.get("{id}"), Some(&true));
+        let excluded = apply(&included, Mode::Exclude);
+        assert_eq!(excluded.adapter_overrides.get("{id}"), Some(&false));
+        assert_eq!(excluded.adapter_overrides.get("{other}"), Some(&false));
+        assert_eq!(apply(&excluded, Mode::Automatic), base);
+        assert_eq!(
+            changed_override(base, "{id}".into(), Mode::Include, |_| false),
+            None
+        );
+    }
+
+    #[derive(Default)]
+    struct Run {
+        value: Option<String>,
+        writes: u32,
+        fail_read: bool,
+        /// Writes beyond this many fail.
+        write_limit: Option<u32>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeRun(Rc<RefCell<Run>>);
+
+    impl StartupStore for FakeRun {
+        fn read(&self) -> io::Result<Option<String>> {
+            let run = self.0.borrow();
+            if run.fail_read {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            Ok(run.value.clone())
+        }
+        fn write(&mut self, command: Option<&str>) -> io::Result<()> {
+            let mut run = self.0.borrow_mut();
+            if run.write_limit.is_some_and(|n| run.writes >= n) {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            run.writes += 1;
+            run.value = command.map(str::to_string);
+            Ok(())
+        }
+    }
+
+    const OURS: &str = r#""C:\x\ndt-rust-tray.exe""#;
+    const THEIRS: &str = r#""C:\Net\NetworkDownloadTray.exe" --kept"#;
+
+    fn startup(run: &FakeRun) -> WindowsStartup<FakeRun> {
+        let exe = std::path::PathBuf::from(OURS.trim_matches('"'));
+        WindowsStartup::with(run.clone(), Some(exe), |_| true)
+    }
+
+    fn run_with(value: Option<&str>) -> FakeRun {
+        let run = FakeRun::default();
+        run.0.borrow_mut().value = value.map(str::to_string);
+        run
+    }
+
+    #[test]
+    fn each_checkbox_changes_its_own_setting() {
+        let run = run_with(Some(THEIRS));
+        let click = |id, on| {
+            let out = change_flag(id, on, Settings::new(), &mut startup(&run), |_| true);
+            match out {
+                FlagChange::Saved(s) => s,
+                _ => panic!("not saved"),
+            }
+        };
+        let mut want = Settings::new();
+        want.start_minimized_to_tray = true;
+        assert_eq!(click(ID_MIN, true), want);
+        let mut want = Settings::new();
+        want.show_diagnostics = false;
+        assert_eq!(click(ID_DIAG, false), want);
+        assert_eq!(
+            run.0.borrow().writes,
+            0,
+            "only Start with Windows writes Run"
+        );
+
+        let mut want = Settings::new();
+        want.auto_start_with_windows = true;
+        assert_eq!(click(ID_AUTO, true), want);
+        assert_eq!(run.0.borrow().value.as_deref(), Some(OURS));
+        assert_eq!(click(ID_AUTO, false), Settings::new());
+        assert_eq!(run.0.borrow().value, None);
+    }
+
+    #[test]
+    fn a_failed_save_puts_the_previous_run_value_back() {
+        for before in [Some(THEIRS), None] {
+            for on in [true, false] {
+                let run = run_with(before);
+                let out = change_flag(ID_AUTO, on, Settings::new(), &mut startup(&run), |_| {
+                    let now = run.0.borrow().value.clone();
+                    assert_eq!(now.as_deref(), on.then_some(OURS), "Run is changed first");
+                    false
+                });
+                assert!(matches!(out, FlagChange::NotSaved(None)));
+                assert_eq!(run.0.borrow().value.as_deref(), before, "{on}");
+            }
+        }
+        let run = run_with(Some(THEIRS));
+        let out = change_flag(ID_MIN, true, Settings::new(), &mut startup(&run), |_| false);
+        assert!(matches!(out, FlagChange::NotSaved(None)));
+        assert_eq!(run.0.borrow().writes, 0);
+
+        let run = run_with(Some(THEIRS));
+        run.0.borrow_mut().write_limit = Some(1);
+        let out = change_flag(ID_AUTO, true, Settings::new(), &mut startup(&run), |_| {
+            false
+        });
+        assert!(
+            matches!(out, FlagChange::NotSaved(Some(_))),
+            "restore failed"
+        );
+    }
+
+    #[test]
+    fn nothing_is_saved_when_the_run_value_cannot_be_read_or_written() {
+        let save = |_: &Settings| -> bool { panic!("must not save") };
+        let run = run_with(Some(THEIRS));
+        run.0.borrow_mut().fail_read = true;
+        let out = change_flag(ID_AUTO, false, Settings::new(), &mut startup(&run), save);
+        assert!(matches!(out, FlagChange::ReadStartupFailed(_)));
+        assert_eq!(run.0.borrow().writes, 0);
+
+        let run = run_with(Some(THEIRS));
+        run.0.borrow_mut().write_limit = Some(0);
+        let out = change_flag(ID_AUTO, true, Settings::new(), &mut startup(&run), save);
+        assert!(matches!(out, FlagChange::ChangeStartupFailed(_)));
+        assert_eq!(run.0.borrow().value.as_deref(), Some(THEIRS));
     }
 
     #[test]
@@ -1515,8 +1934,58 @@ mod tests {
         assert!(text.ends_with(&c()));
     }
 
+    // The real diagnostics window, never shown. Reads (never writes) the real Run value.
+    #[test]
+    fn closing_to_the_tray_frees_the_fonts_and_keeps_the_filter_and_widths() {
+        let _turn = turn();
+        unsafe {
+            state().registered = true;
+            create();
+            let first = ui().hwnd;
+            assert!(!first.is_null() && IsWindowVisible(first) == 0);
+            SendMessageW(item(ID_FILTER), CB_SETCURSEL, 1, 0);
+            command(ID_FILTER as WPARAM | (CBN_SELCHANGE as WPARAM) << 16);
+            SendMessageW(item(ID_LIST), LVM_SETCOLUMNWIDTH, 8, 333);
+            column_sized(8);
+            let width = session().widths[8];
+            assert!(width.is_some());
+            let fonts = [ui().font, ui().big, ui().title];
+            // GetObjectType still answers for a deleted font; GetObjectW does not.
+            let alive = |f: HFONT| {
+                let mut lf: LOGFONTW = zeroed();
+                let size = size_of::<LOGFONTW>() as i32;
+                GetObjectW(f, size, &mut lf as *mut _ as *mut c_void) != 0
+            };
+            assert!(fonts.iter().all(|&f| alive(f)));
+
+            SendMessageW(first, WM_CLOSE, 0, 0);
+            assert!(IsWindow(first) == 0 && ui().hwnd.is_null());
+            assert!(!fonts.iter().any(|&f| alive(f)));
+
+            create();
+            assert!(!ui().hwnd.is_null());
+            assert_eq!(ui().filter, Filter::Included);
+            assert_eq!(SendMessageW(item(ID_FILTER), CB_GETCURSEL, 0, 0), 1);
+            assert_eq!(session().widths[8], width);
+            // The new list really got it back (within DPI rounding).
+            let restored = SendMessageW(item(ID_LIST), LVM_GETCOLUMNWIDTH, 8, 0);
+            assert!((restored - 333).abs() <= 1, "{restored}");
+            // IDCANCEL, as sent for Esc while the filter list is closed.
+            command(2);
+            assert!(ui().hwnd.is_null());
+
+            state().registered = false;
+            *session() = Session {
+                filter: Filter::All,
+                sort: None,
+                widths: [None; COLS],
+            };
+        }
+    }
+
     #[test]
     fn the_window_is_closed_until_shown() {
+        let _turn = turn();
         assert!(ui().hwnd.is_null());
         assert_eq!(wide("ab"), [97, 98, 0]);
     }

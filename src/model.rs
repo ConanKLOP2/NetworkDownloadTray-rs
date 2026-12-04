@@ -300,6 +300,7 @@ mod tests {
     fn row_cells_follow_the_column_order() {
         let mut e = entry("Wi-Fi", 1_500, true);
         e.mode = Mode::Include;
+        e.reason = "Chosen";
         let cells: Vec<String> = (0..COLUMNS.len()).map(|c| cell(&e, c)).collect();
         assert_eq!(
             cells,
@@ -311,7 +312,7 @@ mod tests {
                 "Up",
                 "Wi-Fi adapter",
                 "1,500",
-                "",
+                "Chosen",
                 "{ID-Wi-Fi}"
             ]
         );
@@ -360,6 +361,7 @@ mod tests {
         let b = Sort::click(Some(a), 2);
         assert!(!b.asc);
         assert!(Sort::click(Some(b), 3).asc);
+        assert_eq!(Sort::click(Some(a), 3), Sort { col: 3, asc: true });
     }
 
     #[test]
@@ -404,5 +406,43 @@ mod tests {
             copy_text(&e),
             "{ID-Eth}\r\nEth\r\nEth adapter\r\nEthernet / Up\r\nMode: Exclude\r\nStatus is not Up"
         );
+    }
+
+    #[test]
+    fn every_known_type_and_status_has_its_net_name() {
+        for (t, name) in [
+            (1, "Other"),
+            (6, "Ethernet"),
+            (9, "TokenRing"),
+            (15, "Fddi"),
+            (23, "Ppp"),
+            (24, "Loopback"),
+            (28, "Slip"),
+            (37, "Atm"),
+            (62, "FastEthernetT"),
+            (69, "FastEthernetFx"),
+            (71, "Wireless80211"),
+            (94, "AsymmetricDsl"),
+            (117, "GigabitEthernet"),
+            (131, "Tunnel"),
+            (144, "Ieee1394"),
+            (243, "Wman"),
+            (244, "Wwanpp"),
+            (245, "Wwanpp2"),
+            (0, "Unknown"),
+        ] {
+            assert_eq!(type_name(t), name, "{t}");
+        }
+        for (s, name) in [
+            (1, "Up"),
+            (2, "Down"),
+            (3, "Testing"),
+            (4, "Unknown"),
+            (5, "Dormant"),
+            (6, "NotPresent"),
+            (7, "LowerLayerDown"),
+        ] {
+            assert_eq!(status_name(s), name, "{s}");
+        }
     }
 }

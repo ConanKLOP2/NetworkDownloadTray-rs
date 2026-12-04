@@ -50,6 +50,17 @@ impl<N: Native> Provider<N> {
         self.dirty = true;
     }
 
+    #[cfg(test)]
+    pub fn full_read_pending(&self) -> bool {
+        self.dirty
+    }
+
+    /// As after a successful full read: nothing asks for another one.
+    #[cfg(test)]
+    pub fn settle(&mut self) {
+        self.dirty = false;
+    }
+
     /// Description of the first included adapter as of the last full read (the hot set cannot change
     /// between full reads), cut to what a tooltip can hold.
     pub fn description(&self) -> &[u16] {
@@ -161,6 +172,10 @@ mod tests {
         fail_full: bool,
         fail_entry: bool,
         swap_guid: bool,
+        /// An interface change that lands while the table is being read.
+        change_during_full: bool,
+        /// Extra characters appended to every description.
+        desc_padding: usize,
     }
 
     fn fake(n: u8, octets: u64) -> Fake {
@@ -176,11 +191,15 @@ mod tests {
     impl Native for FakeNative {
         fn full(&mut self, mut f: impl FnMut(&Row)) -> bool {
             self.full_calls += 1;
+            if self.change_during_full {
+                self.generation.set(self.generation.get() + 1);
+            }
             if self.fail_full {
                 return false;
             }
             let name: Vec<u16> = "Ethernet".encode_utf16().collect();
-            let desc: Vec<u16> = "Intel".encode_utf16().collect();
+            let mut desc: Vec<u16> = "Intel".encode_utf16().collect();
+            desc.resize(desc.len() + self.desc_padding, b'x' as u16);
             for r in &self.rows {
                 f(&Row {
                     luid: r.luid,
@@ -406,19 +425,44 @@ mod tests {
         assert!(p.last_read_full);
     }
 
+    // The software loopback exists and is up on every Windows machine; forcing it in (and everything
+    // else out) makes the hot set independent of the real adapters.
     #[test]
-    fn real_native_fast_read_matches_the_full_read() {
+    fn the_real_native_source_takes_the_fast_path_for_an_included_adapter() {
+        let mut loopback = None;
+        let mut map = std::collections::BTreeMap::new();
+        let ok = unsafe {
+            crate::adapters::for_each_row(|r| {
+                let chosen = loopback.is_none() && r.typ == 24 && r.status == STATUS_UP;
+                if chosen {
+                    loopback = Some(r.guid);
+                }
+                map.insert(crate::adapters::guid_string(&r.guid), chosen);
+            })
+        };
+        assert!(ok);
+        let loopback = loopback.expect("no loopback interface");
+        let overrides = Overrides::from_settings(&map);
         let mut p = Provider::new(crate::adapters::SystemNative::new());
         let mut t = Tracker::new();
-        for ms in [0, 1000] {
-            t.begin(ms as f64 / 1000.0);
-            assert!(p.read(ms, &Overrides::new(), &mut t));
+        // A real interface change between the two reads rightly forces a full one: try again.
+        let fast = (0..5).any(|_| {
+            p.invalidate();
+            t.reset();
+            t.begin(0.0);
+            assert!(p.read(0, &overrides, &mut t));
+            assert!(p.last_read_full);
+            assert_eq!(t.finish().included, 1);
+            t.begin(1.0);
+            assert!(p.read(1000, &overrides, &mut t));
             let r = t.finish();
-            if ms == 1000 && r.available() {
-                assert!(!p.last_read_full || p.hot.len() > HOT_LIMIT);
-                assert!(r.speed >= 0.0);
-            }
-        }
+            assert_eq!(r.included, 1);
+            assert!(!r.measuring() && r.speed >= 0.0);
+            !p.last_read_full
+        });
+        assert!(fast, "GetIfEntry2 never matched the full read");
+        assert_eq!(p.hot.len(), 1);
+        assert_eq!(p.hot[0].guid, loopback);
     }
 
     #[test]
@@ -462,5 +506,42 @@ mod tests {
         }
         assert_eq!(crate::alloc_count::get() - before, 0);
         assert!(!p.last_read_full);
+    }
+
+    #[test]
+    fn a_change_that_lands_during_a_full_read_forces_the_next_one() {
+        let mut p = provider(vec![fake(1, 0)]);
+        let mut t = Tracker::new();
+        p.native.change_during_full = true;
+        tick(&mut p, &mut t, 0, 0);
+        p.native.change_during_full = false;
+        tick(&mut p, &mut t, 1000, 0);
+        assert!(p.last_read_full);
+        tick(&mut p, &mut t, 2000, 0);
+        assert!(!p.last_read_full);
+    }
+
+    #[test]
+    fn with_nothing_included_every_read_is_full() {
+        let mut down = fake(1, 0);
+        down.up = false;
+        let mut p = provider(vec![down]);
+        let mut t = Tracker::new();
+        tick(&mut p, &mut t, 0, 0);
+        // An adapter that came up without a notification is seen on the very next tick.
+        p.native.rows[0].up = true;
+        let (_, n) = tick(&mut p, &mut t, 1000, 0);
+        assert!(p.last_read_full);
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn a_description_longer_than_the_buffer_is_cut() {
+        let mut p = provider(vec![fake(1, 0)]);
+        p.native.desc_padding = 300;
+        let mut t = Tracker::new();
+        tick(&mut p, &mut t, 0, 0);
+        let want = format!("Intel{}", "x".repeat(DESC_MAX - 5));
+        assert_eq!(String::from_utf16_lossy(p.description()), want);
     }
 }

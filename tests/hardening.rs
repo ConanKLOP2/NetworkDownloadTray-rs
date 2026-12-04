@@ -46,6 +46,51 @@ impl Pe {
     }
 }
 
+impl Pe {
+    /// Names imported (not delay-loaded) from `dll`.
+    fn imported_names(&self, dll: &str) -> Vec<String> {
+        let (start, _) = self.directory(1);
+        let text = |at: usize| {
+            let s = &self.0[at..];
+            let end = s.iter().position(|&b| b == 0).unwrap();
+            String::from_utf8_lossy(&s[..end]).into_owned()
+        };
+        let descriptor = (0..)
+            .map(|i| start + i * 20)
+            .take_while(|&d| self.u32(d + 12) != 0)
+            .find(|&d| text(self.offset(self.u32(d + 12))).eq_ignore_ascii_case(dll))
+            .expect("DLL is not imported");
+        let thunks = self.offset(self.u32(descriptor));
+        (0..)
+            .map(|i| {
+                let at = thunks + i * 8;
+                u64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
+            })
+            .take_while(|&t| t != 0)
+            .filter(|&t| t >> 63 == 0)
+            .map(|t| text(self.offset(t as u32) + 2))
+            .collect()
+    }
+
+    /// The first resource of type `kind`.
+    fn resource(&self, kind: u32) -> &[u8] {
+        let (root, _) = self.directory(2);
+        let entries = |dir: usize| {
+            let n = (self.u16(dir + 12) + self.u16(dir + 14)) as usize;
+            (0..n).map(move |i| dir + 16 + i * 8)
+        };
+        let child = |entry: usize| root + (self.u32(entry + 4) & 0x7FFF_FFFF) as usize;
+        let of_kind = entries(root)
+            .find(|&e| self.u32(e) == kind)
+            .expect("resource type is missing");
+        let name = entries(child(of_kind)).next().unwrap();
+        let language = entries(child(name)).next().unwrap();
+        let data = child(language);
+        let at = self.offset(self.u32(data));
+        &self.0[at..at + self.u32(data + 4) as usize]
+    }
+}
+
 fn exe() -> Pe {
     Pe(std::fs::read(env!("CARGO_BIN_EXE_ndt-rust-tray")).unwrap())
 }
@@ -86,4 +131,26 @@ fn control_flow_guard_and_cet_are_enabled() {
             .any(|e| pe.u32(e + 12) == 20 && pe.u32(pe.u32(e + 24) as usize) & 1 != 0);
         assert!(cet, "CETCOMPAT");
     }
+}
+
+#[test]
+fn run_time_dll_loads_are_restricted() {
+    // main() must narrow the search path before the delay-loaded DLLs are resolved.
+    let names = exe().imported_names("kernel32.dll");
+    assert!(
+        names.iter().any(|n| n == "SetDefaultDllDirectories"),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn the_manifest_asks_for_visual_styles_and_per_monitor_dpi() {
+    let pe = exe();
+    // RT_MANIFEST
+    let manifest = String::from_utf8_lossy(pe.resource(24));
+    assert!(
+        manifest.contains("Microsoft.Windows.Common-Controls") && manifest.contains("6.0.0.0"),
+        "{manifest}"
+    );
+    assert!(manifest.contains("PerMonitorV2"), "{manifest}");
 }

@@ -199,4 +199,27 @@ mod tests {
         let r = Reading { speed: 0.5, ..r };
         assert_eq!(r.value(), 1);
     }
+
+    #[test]
+    fn an_idle_adapter_reads_zero_not_measuring() {
+        let mut t = Tracker::new();
+        sample(&mut t, 0.0, &[(A, 5_000)]);
+        for i in 1..=3 {
+            let r = sample(&mut t, i as f64, &[(A, 5_000)]);
+            assert!(r.comparable && !r.measuring(), "{i}");
+            assert_eq!((r.speed, r.value()), (0.0, 0));
+        }
+    }
+
+    #[test]
+    fn speed_uses_the_time_actually_elapsed() {
+        let mut t = Tracker::new();
+        sample(&mut t, 0.0, &[(A, 0)]);
+        // A late tick: 2.5 MB in two seconds is 10 Mbps.
+        let r = sample(&mut t, 2.0, &[(A, 2_500_000)]);
+        assert!((r.speed - 10.0).abs() < 1e-9, "{}", r.speed);
+        // An early one: 625 kB in half a second is 10 Mbps too.
+        let r = sample(&mut t, 2.5, &[(A, 3_125_000)]);
+        assert!((r.speed - 10.0).abs() < 1e-9, "{}", r.speed);
+    }
 }

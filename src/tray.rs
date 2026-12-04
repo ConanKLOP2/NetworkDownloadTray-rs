@@ -1,4 +1,4 @@
-use crate::adapters::{Overrides, SystemNative};
+use crate::adapters::{Native, Overrides, SystemNative};
 use crate::applog;
 use crate::provider::Provider;
 use crate::render::{format_text, icon_size, make_icon, write_tip, Source};
@@ -271,40 +271,73 @@ fn log_line(path: &str, included: usize, speed: f64, text: &[u8]) {
     }
 }
 
+/// What one sampling tick produced.
+struct Sample {
+    last: (bool, bool, u32),
+    included: usize,
+    read_ok: bool,
+    text: [u8; 4],
+    len: usize,
+    tip: [u16; 128],
+}
+
+/// Reads the counters at `now` (seconds) and formats the result; touches neither the shell nor the app log.
+fn sample<N: Native>(
+    now: f64,
+    provider: &mut Provider<N>,
+    tracker: &mut Tracker,
+    overrides: &Overrides,
+    log: Option<&str>,
+) -> Sample {
+    tracker.begin(now);
+    let read_ok = provider.read((now * 1000.0) as u64, overrides, tracker);
+    let reading = tracker.finish();
+
+    let available = reading.available();
+    let measuring = reading.measuring();
+    let value = reading.value();
+    let (text, len) = format_text(value, available, measuring);
+    if let Some(path) = log {
+        log_line(path, reading.included, reading.speed, &text[..len]);
+    }
+
+    let source = match reading.included {
+        _ if !read_ok => Source::ReadFailed,
+        1 => Source::Adapter(provider.description()),
+        n => Source::Count(n),
+    };
+    let mut tip = [0u16; 128];
+    write_tip(&mut tip, measuring, available, value, source);
+    Sample {
+        last: (available, measuring, value),
+        included: reading.included,
+        read_ok,
+        text,
+        len,
+        tip,
+    }
+}
+
 pub unsafe fn tick(sp: *mut State) {
-    let (text, len, tip, read_ok) = {
+    let r = {
         let s = &mut *sp;
         let now = now_secs(s.qpf);
-        s.tracker.begin(now);
-        let read_ok = s
-            .provider
-            .read((now * 1000.0) as u64, &s.overrides, &mut s.tracker);
-        let reading = s.tracker.finish();
-
-        let available = reading.available();
-        let measuring = reading.measuring();
-        let value = reading.value();
-        s.last = (available, measuring, value);
-        s.included = reading.included;
-        s.read_ok = read_ok;
-        let (text, len) = format_text(value, available, measuring);
-        if let Some(path) = &s.log {
-            log_line(path, reading.included, reading.speed, &text[..len]);
-        }
-
-        let source = match reading.included {
-            _ if !read_ok => Source::ReadFailed,
-            1 => Source::Adapter(s.provider.description()),
-            n => Source::Count(n),
-        };
-        let mut tip = [0u16; 128];
-        write_tip(&mut tip, measuring, available, value, source);
-        (text, len, tip, read_ok)
+        let r = sample(
+            now,
+            &mut s.provider,
+            &mut s.tracker,
+            &s.overrides,
+            s.log.as_deref(),
+        );
+        s.last = r.last;
+        s.included = r.included;
+        s.read_ok = r.read_ok;
+        r
     };
-    if !read_ok {
+    if !r.read_ok {
         applog::error("Read network adapters", "GetIfTable2 failed");
     }
-    commit(sp, text, len, tip);
+    commit(sp, r.text, r.len, r.tip);
 }
 
 /// Re-reads the taskbar theme and redraws if it (or the icon size) changed.
@@ -462,6 +495,7 @@ unsafe fn commit_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::{Entry, Row};
 
     #[test]
     fn applying_settings_swaps_overrides_and_drops_the_baseline() {
@@ -530,14 +564,31 @@ mod tests {
     }
 
     #[test]
-    fn reset_forces_a_full_native_read() {
-        let mut s = with_baseline();
-        s.provider.native = SystemNative::new();
-        s.reset_measurements();
-        let mut t = Tracker::new();
-        t.begin(0.0);
-        s.provider.read(0, &s.overrides, &mut t);
-        assert!(s.provider.last_read_full);
+    fn every_reset_forces_a_full_native_read() {
+        type Reset = fn(&mut State);
+        let resets: [(&str, Reset); 7] = [
+            ("new settings", |s| s.apply_settings(Settings::new())),
+            ("lock", |s| s.lock()),
+            ("unlock", |s| {
+                s.unlock();
+            }),
+            ("disconnect", |s| s.disconnect()),
+            ("connect", |s| {
+                s.connect();
+            }),
+            ("suspend", |s| s.suspend()),
+            ("resume", |s| {
+                s.resume();
+            }),
+        ];
+        for (name, reset) in resets {
+            let mut s = with_baseline();
+            s.provider.settle();
+            assert!(!s.provider.full_read_pending());
+            reset(&mut s);
+            assert!(s.provider.full_read_pending(), "{name}");
+            assert!(measuring_after(&mut s), "{name}");
+        }
     }
 
     use std::cell::Cell;
@@ -799,5 +850,264 @@ mod tests {
         assert!(s.locked && s.paused());
         assert!(s.unlock());
         assert!(!s.paused());
+    }
+
+    #[test]
+    fn unlock_while_disconnected_stays_paused() {
+        let mut s = with_baseline();
+        s.disconnect();
+        s.lock();
+        assert!(!s.unlock(), "still disconnected");
+        assert!(s.paused());
+        assert!(s.connect());
+    }
+
+    #[test]
+    fn an_icon_size_change_redraws_at_once() {
+        let sh = fake_shell(false);
+        let mut s = started_with_icon(&sh);
+        let size = s.icon_px;
+        s.icon_px = size + 1;
+        s.icon = null_mut();
+        unsafe { refresh_icon_with(&mut s, &sh, fake_icon) };
+        assert_eq!((s.icon, s.icon_px), (1usize as HICON, size));
+    }
+
+    thread_local! {
+        static BUILT: Cell<HICON> = const { Cell::new(null_mut()) };
+    }
+
+    // A real icon object (never handed to the real shell), remembered even if it is not kept.
+    unsafe fn real_icon(_: i32, text: &[u8], light: bool) -> HICON {
+        let icon = make_icon(16, text, light);
+        BUILT.set(icon);
+        icon
+    }
+
+    fn alive(icon: HICON) -> bool {
+        use windows_sys::Win32::Graphics::Gdi::DeleteObject;
+        unsafe {
+            let mut info: ICONINFO = zeroed();
+            if GetIconInfo(icon, &mut info) == 0 {
+                return false;
+            }
+            DeleteObject(info.hbmMask);
+            DeleteObject(info.hbmColor);
+            true
+        }
+    }
+
+    #[test]
+    fn an_icon_is_destroyed_only_once_it_is_no_longer_shown() {
+        let sh = fake_shell(false);
+        let mut s = State::new();
+        shown(&sh, &mut s, b"1", real_icon);
+        let first = s.icon;
+        assert!(alive(first));
+        shown(&sh, &mut s, b"2", real_icon);
+        let second = s.icon;
+        assert!(alive(second) && !alive(first), "replaced icon is destroyed");
+        // The partial and the full modify fail and the add is a duplicate: the new icon is dropped.
+        sh.fail_modify.set(2);
+        shown(&sh, &mut s, b"3", real_icon);
+        let rejected = BUILT.get();
+        assert_ne!(rejected, second);
+        assert_eq!(s.icon, second);
+        assert!(alive(second) && !alive(rejected));
+        unsafe { DestroyIcon(second) };
+    }
+
+    #[derive(Default)]
+    struct RecordingShell {
+        calls: std::cell::RefCell<Vec<(&'static str, NOTIFYICONDATAW)>>,
+        reject_modify: Cell<bool>,
+    }
+
+    impl RecordingShell {
+        fn record(&self, call: &'static str, n: &NOTIFYICONDATAW) {
+            self.calls.borrow_mut().push((call, *n));
+        }
+
+        fn take(&self) -> Vec<(&'static str, NOTIFYICONDATAW)> {
+            self.calls.take()
+        }
+    }
+
+    impl Shell for RecordingShell {
+        fn add(&self, n: &NOTIFYICONDATAW) -> bool {
+            self.record("add", n);
+            true
+        }
+        fn modify(&self, n: &NOTIFYICONDATAW) -> bool {
+            self.record("modify", n);
+            !self.reject_modify.replace(false)
+        }
+        fn set_version(&self, n: &NOTIFYICONDATAW) -> bool {
+            self.record("version", n);
+            true
+        }
+    }
+
+    fn assert_full(n: &NOTIFYICONDATAW, icon: usize, tip: [u16; 128]) {
+        assert_eq!(n.cbSize as usize, size_of::<NOTIFYICONDATAW>());
+        assert_eq!((n.hWnd as usize, n.uID), (0x1234, 1));
+        assert_eq!(n.uFlags, NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP);
+        assert_eq!(n.uCallbackMessage, WM_TRAY);
+        assert_eq!(n.hIcon as usize, icon);
+        let sent = n.szTip;
+        assert_eq!(sent, tip);
+    }
+
+    #[test]
+    fn the_shell_gets_a_complete_registration_and_minimal_updates() {
+        let sh = RecordingShell::default();
+        let mut s = State::new();
+        s.hwnd = 0x1234 as HWND;
+        s.icon = 5 as HICON;
+        s.tip[0] = b'a' as u16;
+        unsafe { tray_add_with(&mut s, &sh) };
+        let calls = sh.take();
+        assert_eq!((calls[0].0, calls[1].0), ("add", "version"));
+        assert_full(&calls[0].1, 5, s.tip);
+
+        let mut tip = [0u16; 128];
+        let mut send = |text: u8, tip: [u16; 128]| {
+            unsafe { commit_with(&mut s, &sh, [text, 0, 0, 0], 1, tip, fake_icon) };
+            sh.take()
+        };
+        // First commit: a new icon (dark theme: fake handle 1) and a new tooltip.
+        tip[0] = b'b' as u16;
+        let calls = send(b'1', tip);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.uFlags, NIF_SHOWTIP | NIF_ICON | NIF_TIP);
+        assert_eq!(calls[0].1.hIcon as usize, 1);
+
+        tip[0] = b'c' as u16;
+        let calls = send(b'1', tip);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.uFlags, NIF_SHOWTIP | NIF_TIP);
+        let sent = calls[0].1.szTip;
+        assert_eq!(sent, tip);
+
+        let calls = send(b'2', tip);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.uFlags, NIF_SHOWTIP | NIF_ICON);
+
+        assert!(send(b'2', tip).is_empty(), "nothing changed, nothing sent");
+
+        // A refused partial update is followed by a complete one.
+        sh.reject_modify.set(true);
+        tip[0] = b'd' as u16;
+        let calls = send(b'2', tip);
+        assert_eq!((calls[0].0, calls[1].0), ("modify", "modify"));
+        assert_full(&calls[1].1, 1, tip);
+    }
+
+    /// `count` physical adapters sharing one octet counter value.
+    struct Net {
+        count: u8,
+        octets: u64,
+        full: u32,
+        polls: u32,
+        fail: bool,
+    }
+
+    impl Native for Net {
+        fn full(&mut self, mut f: impl FnMut(&Row)) -> bool {
+            self.full += 1;
+            if self.fail {
+                return false;
+            }
+            let name: Vec<u16> = "Ethernet".encode_utf16().collect();
+            for n in 1..=self.count {
+                let desc: Vec<u16> = format!("NIC {n}").encode_utf16().collect();
+                f(&Row {
+                    luid: n as u64,
+                    guid: [n; 16],
+                    name: &name,
+                    desc: &desc,
+                    typ: 6,
+                    status: 1,
+                    in_octets: self.octets,
+                });
+            }
+            true
+        }
+        fn entry(&mut self, luid: u64) -> Option<Entry> {
+            self.polls += 1;
+            Some(Entry {
+                guid: [luid as u8; 16],
+                status: 1,
+                in_octets: self.octets,
+            })
+        }
+        fn generation(&self) -> u32 {
+            0
+        }
+    }
+
+    fn tip_of(r: &Sample) -> String {
+        let n = r.tip.iter().position(|&c| c == 0).unwrap();
+        String::from_utf16(&r.tip[..n]).unwrap()
+    }
+
+    #[test]
+    fn a_tick_samples_in_milliseconds_and_describes_the_source() {
+        let log = std::env::temp_dir().join(format!("ndt-rs-{}-tick.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let mut p = Provider::new(Net {
+            count: 1,
+            octets: 0,
+            full: 0,
+            polls: 0,
+            fail: false,
+        });
+        let mut t = Tracker::new();
+        let o = Overrides::new();
+        let mut run = |p: &mut Provider<Net>, now: f64| sample(now, p, &mut t, &o, log.to_str());
+        let r = run(&mut p, 1000.0);
+        assert_eq!(r.last, (true, true, 0));
+        assert_eq!(&r.text[..r.len], b"...");
+        assert_eq!(tip_of(&r), "Download: measuring...\nNIC 1");
+        for second in 1..=4 {
+            p.native.octets += 1_250_000;
+            let r = run(&mut p, 1000.0 + second as f64);
+            assert_eq!(
+                (r.last, r.included, r.read_ok),
+                ((true, false, 10), 1, true)
+            );
+            assert_eq!(&r.text[..r.len], b"10");
+            assert_eq!(tip_of(&r), "Download: 10 Mbps\nNIC 1");
+        }
+        assert_eq!((p.native.full, p.native.polls), (1, 4));
+        // Five seconds after the full read: the provider is told the time in milliseconds.
+        run(&mut p, 1005.0);
+        assert_eq!((p.native.full, p.native.polls), (2, 4));
+
+        p.native.count = 2;
+        p.invalidate();
+        let r = run(&mut p, 1006.0);
+        assert_eq!(r.included, 2);
+        assert!(tip_of(&r).ends_with("\n2 included adapters"));
+
+        p.native.fail = true;
+        p.invalidate();
+        let r = run(&mut p, 1007.0);
+        assert_eq!((r.last.0, r.included, r.read_ok), (false, 0, false));
+        assert_eq!(&r.text[..r.len], b"-");
+        assert_eq!(
+            tip_of(&r),
+            "Download: unavailable\nNetwork statistics unavailable"
+        );
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 8);
+        assert!(
+            lines[1].ends_with("\tadapters=1\tMbps=10.0000\ttext=10"),
+            "{}",
+            lines[1]
+        );
+        let _ = std::fs::remove_file(&log);
     }
 }

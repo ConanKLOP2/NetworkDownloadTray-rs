@@ -623,4 +623,46 @@ mod tests {
         assert_eq!(s.encode_utf16().count(), 126);
         assert!(s.ends_with('x'));
     }
+
+    // Sizes with a margin: the canvas is enlarged by a whole factor and centred, so the icon equals the
+    // margin-free icon of the covered size, shifted by the (expected, spelled out) offset.
+    #[test]
+    fn a_size_with_a_margin_centres_the_enlarged_canvas() {
+        let pixels = |size: usize| -> Vec<bool> {
+            let mut buf = [0u8; DIB_MAX];
+            assert!(encode_dib(&mut buf, b"8888", size, false).is_some());
+            let stride = size.div_ceil(32) * 4;
+            let mut out = Vec::new();
+            for y in 0..size {
+                let row = size - 1 - y;
+                for x in 0..size {
+                    let colour = 40 + (row * size + x) * 4;
+                    let lit = buf[colour + 3] != 0;
+                    let mask = 40 + size * size * 4 + row * stride + x / 8;
+                    assert_eq!(buf[mask] & (0x80 >> (x % 8)) == 0, lit, "{size} {x},{y}");
+                    out.push(lit);
+                }
+            }
+            out
+        };
+        for (size, used, offset) in [
+            (17, 16, 0),
+            (19, 16, 1),
+            (23, 20, 1),
+            (28, 24, 2),
+            (36, 32, 2),
+            (63, 60, 1),
+        ] {
+            let (big, small) = (pixels(size), pixels(used));
+            assert!(small.contains(&true));
+            for y in 0..size {
+                for x in 0..size {
+                    let inside = (offset..offset + used).contains(&x)
+                        && (offset..offset + used).contains(&y);
+                    let want = inside && small[(y - offset) * used + x - offset];
+                    assert_eq!(big[y * size + x], want, "{size} {x},{y}");
+                }
+            }
+        }
+    }
 }
