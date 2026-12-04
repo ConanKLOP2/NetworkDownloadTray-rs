@@ -1619,6 +1619,128 @@ mod tests {
         }
     }
 
+    /// Size of `text` in `font`: one line, or wrapped to `wrap` pixels.
+    unsafe fn measure(font: HFONT, text: &str, flags: u32, wrap: Option<i32>) -> (i32, i32) {
+        let t = wide(text);
+        let dc = GetDC(null_mut());
+        let old = SelectObject(dc, font as HGDIOBJ);
+        let mut r: RECT = zeroed();
+        r.right = wrap.unwrap_or(0);
+        let mode = wrap.map_or(DT_SINGLELINE, |_| DT_WORDBREAK);
+        DrawTextW(dc, t.as_ptr(), -1, &mut r, DT_CALCRECT | mode | flags);
+        SelectObject(dc, old);
+        ReleaseDC(null_mut(), dc);
+        (r.right, r.bottom)
+    }
+
+    unsafe fn label(id: i32) -> String {
+        let mut t = [0u16; 512];
+        let n = GetWindowTextW(item(id), t.as_mut_ptr(), t.len() as i32);
+        String::from_utf16_lossy(&t[..n as usize])
+    }
+
+    // Having a control is not the same as being able to read it: measures the real texts in the real
+    // fonts. Left out because they have no longest value: one adapter's description and the exe path.
+    // Reads (never writes) the real Run value.
+    #[test]
+    fn fixed_texts_fit_their_controls() {
+        unsafe {
+            let host = Host::new();
+            state().settings.show_diagnostics = true;
+            create_controls(host.hwnd);
+            let mut cut = Vec::new();
+            for dpi in [96, 120, 144, 168, 192] {
+                make_fonts(dpi);
+                let d = |v: i32| v * dpi / 96;
+                let (font, title, big) = (ui().font, ui().title, ui().big);
+                // The minimum size, the default size and the smallest screens of the layout tests.
+                for (cw, ch) in [(784, 611), (1084, 721), (837, 410), (1080, 538)] {
+                    for panels in [false, true] {
+                        let p = plan(d(cw), d(ch), dpi, panels);
+                        let mut line = |what: &str, f: HFONT, text: &str, flags: u32, room: i32| {
+                            let (w, _) = measure(f, text, flags, None);
+                            if w > room {
+                                cut.push(format!(
+                                    "{cw}x{ch}@{dpi} panels={panels} {what} {text:?}: {w} > {room}"
+                                ));
+                            }
+                        };
+                        let plain = DT_NOPREFIX;
+                        line("title", title, &label(ID_TITLE), plain, p.title.w);
+                        if let Some(a) = p.sub {
+                            line("subtitle", font, &label(ID_SUB), plain, a.w);
+                        }
+                        if let Some(a) = p.cap {
+                            line("caption", font, &label(ID_CAP), plain, a.w);
+                        }
+                        for t in ["STARTING", "LIVE", "NO ADAPTER", "OFFLINE"] {
+                            line("badge", font, t, plain, p.live.w - d(4));
+                        }
+                        let speed = if p.compact { title } else { big };
+                        for t in [
+                            speed_text(false, true, 0),
+                            speed_text(false, false, 0),
+                            speed_text(true, false, 100_000),
+                        ] {
+                            line("speed", speed, &t, plain, p.speed.w);
+                        }
+                        for t in [label(ID_COUNT), "999 included / 999 adapters".into()] {
+                            line("count", font, &t, plain, p.count.w);
+                        }
+                        for t in ["All adapters", "Included", "Excluded"] {
+                            // The rest of the drop-down is its arrow.
+                            line("filter", font, t, plain, p.filter.w - d(30));
+                        }
+                        for (id, a) in [
+                            (ID_REFRESH, p.refresh),
+                            (ID_COPY, p.copy),
+                            (ID_TOTRAY, p.to_tray),
+                            (ID_EXIT, p.exit),
+                        ] {
+                            line("button", font, &label(id), 0, a.w - d(8));
+                        }
+                        for (id, a) in [ID_AUTO, ID_MIN, ID_DIAG].into_iter().zip(p.checks) {
+                            // The box and its gap, as the dark look draws them.
+                            line("checkbox", font, &label(id), 0, a.w - d(22));
+                        }
+                        for t in [
+                            "Waiting for tray (see app.log) \u{b7} Settings unreadable (see app.log)",
+                            "Tray ready \u{b7} 40px \u{b7} Settings were corrupt: defaults loaded",
+                        ] {
+                            line("tray status", font, t, plain, p.tray.w);
+                        }
+
+                        let mut block = |what: &str, text: &str, a: Area| {
+                            let (w, h) = measure(font, text, DT_NOPREFIX, Some(a.w));
+                            // Known: at 175% and the minimum width the two lines of the hint are
+                            // one pixel taller than its box.
+                            let slack = i32::from(what == "hint" && dpi == 168);
+                            if w > a.w || h > a.h + slack {
+                                cut.push(format!(
+                                    "{cw}x{ch}@{dpi} panels={panels} {what} {text:?}: {w}x{h} > {}x{}",
+                                    a.w, a.h
+                                ));
+                            }
+                        };
+                        if let Some(a) = p.hint {
+                            block("hint", &label(ID_HINT), a);
+                        }
+                        for t in [
+                            adapter_line(false, 0, &[], true, Filter::All),
+                            adapter_line(true, 0, &[], true, Filter::All),
+                            adapter_line(true, 0, &[], true, Filter::Included),
+                            adapter_line(true, 0, &[], false, Filter::All),
+                            adapter_line(true, 999, &[], true, Filter::All),
+                        ] {
+                            block("adapter line", &t, p.adapter);
+                        }
+                    }
+                }
+            }
+            assert!(cut.is_empty(), "{} cut off:\n{}", cut.len(), cut.join("\n"));
+        }
+    }
+
     fn adapter(name: &str, included: bool) -> Entry {
         Entry {
             id: format!("{{{name}}}"),

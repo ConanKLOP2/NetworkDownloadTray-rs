@@ -374,6 +374,73 @@ mod tests {
         );
     }
 
+    fn inside(a: Area, outer: Area) -> bool {
+        a.x >= outer.x
+            && a.y >= outer.y
+            && a.x + a.w <= outer.x + outer.w
+            && a.y + a.h <= outer.y + outer.h
+    }
+
+    fn overlap(a: Area, b: Area) -> bool {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    }
+
+    // Every client size from a small laptop to 1440p, not just the pinned ones.
+    #[test]
+    fn controls_stay_visible_and_apart_at_every_size() {
+        for dpi in [96, 120, 144, 168, 192] {
+            for cw in (600..=2560).step_by(16).chain([784, 837]) {
+                for ch in 410..=1440 {
+                    for panels in [false, true] {
+                        let (w, h) = (scale(cw, dpi), scale(ch, dpi));
+                        let p = plan(w, h, dpi, panels);
+                        let at = || format!("{cw}x{ch}@{dpi} panels={panels}");
+                        let controls = [
+                            Some(p.title),
+                            p.sub,
+                            Some(p.live),
+                            p.cap,
+                            Some(p.speed),
+                            Some(p.adapter),
+                            Some(p.count),
+                            Some(p.filter),
+                            Some(p.refresh),
+                            Some(p.copy),
+                            Some(p.list),
+                            p.hint,
+                            Some(p.checks[0]),
+                            Some(p.checks[1]),
+                            Some(p.checks[2]),
+                            Some(p.path),
+                            Some(p.tray),
+                            Some(p.to_tray),
+                            Some(p.exit),
+                        ];
+                        for (i, a) in controls.iter().enumerate() {
+                            let Some(a) = *a else { continue };
+                            assert!(a.w > 0 && a.h > 0, "{} #{i} is empty: {a:?}", at());
+                            assert!(inside(a, area(0, 0, w, h)), "{} #{i}: {a:?}", at());
+                            for (j, b) in controls.iter().enumerate().skip(i + 1) {
+                                let Some(b) = *b else { continue };
+                                assert!(!overlap(a, b), "{} #{i} {a:?} / #{j} {b:?}", at());
+                            }
+                        }
+                        let speed = [p.cap, Some(p.speed), Some(p.adapter)];
+                        for a in speed.into_iter().flatten() {
+                            assert!(inside(a, p.speed_panel), "{}: {a:?}", at());
+                        }
+                        for a in p.checks.into_iter().chain([p.path]) {
+                            assert!(inside(a, p.check_panel), "{}: {a:?}", at());
+                        }
+                        assert!(!overlap(p.speed_panel, p.count), "{}", at());
+                        assert!(!overlap(p.check_panel, p.list), "{}", at());
+                        assert!(!overlap(p.check_panel, p.tray), "{}", at());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn compact_starts_below_the_height_that_fits_the_full_list() {
         assert!(!plan(1000, 590, 96, true).compact);
