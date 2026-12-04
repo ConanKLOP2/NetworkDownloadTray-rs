@@ -23,7 +23,8 @@ impl Settings {
     }
 }
 
-/// Set when an existing settings file could not be read at startup: the in-memory defaults must never overwrite it.
+/// Set when an existing settings file could not be read, or was corrupt and could not be backed up:
+/// the in-memory defaults must never overwrite it.
 pub static LOAD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set when a corrupt settings file was replaced by defaults (the window says so).
 pub static LOAD_CORRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -95,7 +96,10 @@ impl SettingsService {
                 name.push(".corrupt");
                 let backup = match std::fs::copy(&self.path, name) {
                     Ok(_) => "backed up to .corrupt".to_string(),
-                    Err(e) => format!("backup failed: {e}"),
+                    Err(e) => {
+                        LOAD_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+                        format!("backup failed: {e}")
+                    }
                 };
                 LOAD_CORRUPT.store(true, std::sync::atomic::Ordering::Relaxed);
                 let path = self.path.display();
@@ -581,7 +585,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_failed_corrupt_backup_is_still_reported_and_leaves_the_file() {
+    fn a_failed_corrupt_backup_blocks_saving_and_leaves_the_file() {
         let _flags = Flags::lock();
         let dir = temp_dir("nobackup");
         // A folder where the backup should go makes the copy fail.
@@ -589,7 +593,7 @@ pub(crate) mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(SettingsService::new(path.clone()).load(), Settings::new());
-        assert!(LOAD_CORRUPT.load(Relaxed));
+        assert!(LOAD_CORRUPT.load(Relaxed) && LOAD_FAILED.load(Relaxed));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1074,7 +1074,7 @@ fn list_due(u: &mut Ui, included: usize) -> bool {
 /// Writes `ns` unless the file could not be read at startup; the error is the text to show.
 fn try_save(ns: &Settings, service: &SettingsService) -> Result<(), String> {
     if crate::settings::LOAD_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err("The existing settings file could not be read at startup, so changes are not saved to avoid overwriting it. Close other programs using it and restart the app.".to_string());
+        return Err("The existing settings file could not be read or backed up at startup, so changes are not saved to avoid overwriting it. See app.log, then restart the app.".to_string());
     }
     service.save(ns).map_err(|e| {
         applog::error("Save settings", &e);

@@ -22,7 +22,7 @@ dưới dạng chữ số pixel trong khay hệ thống, lấy mẫu mỗi giây
 ## Cài đặt
 - File: `%AppData%\NetworkDownloadTray\settings.json`, cùng định dạng với app .NET (đọc/ghi qua lại được):
   `AdapterOverrides` (`{ "{GUID}": true|false }`), `AutoStartWithWindows`, `StartMinimizedToTray`, `ShowDiagnostics` (mặc định `true`).
-- File hỏng được sao sang `settings.json.corrupt` rồi dùng mặc định. Ghi qua file tạm rồi đổi tên.
+- File hỏng được sao sang `settings.json.corrupt` rồi dùng mặc định; nếu không sao lưu được thì không ghi đè file đó cho đến lần mở sau. Ghi qua file tạm rồi đổi tên.
 - Tự khởi động cùng Windows: giá trị `NetworkDownloadTray` trong `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, nội dung là đường dẫn exe có dấu nháy (không có tham số). Bật từ ô "Start with Windows" trong cửa sổ.
 - **Chạy song song với app .NET:** hai app dùng chung `settings.json` và cùng một giá trị Run `NetworkDownloadTray`, nên chỉ một bản được đăng ký khởi động cùng Windows. Ô "Start with Windows" chỉ được tích khi giá trị Run trỏ đúng exe đang chạy; nếu trỏ bản khác thì cửa sổ ghi `Registered for another copy`, và tích vào ô sẽ thay đăng ký đó bằng bản này.
 - Thu nhỏ khi khởi động: ô "Start minimized to tray".
