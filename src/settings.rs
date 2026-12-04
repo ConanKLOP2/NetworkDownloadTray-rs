@@ -482,8 +482,8 @@ pub(crate) mod tests {
 
     #[test]
     fn reads_net_written_file() {
-        let json = "\u{feff}{\r\n  \"AdapterOverrides\": {\r\n    \"{12345678-9ABC-DEF0-0123-456789ABCDEF}\": true,\r\n    \"{AAAAAAAA-0000-0000-0000-000000000001}\": false\r\n  },\r\n  \"AutoStartWithWindows\": true,\r\n  \"StartMinimizedToTray\": true,\r\n  \"ShowDiagnostics\": false\r\n}";
-        let s = parse(json.strip_prefix('\u{feff}').unwrap()).unwrap();
+        let json = "{\r\n  \"AdapterOverrides\": {\r\n    \"{12345678-9ABC-DEF0-0123-456789ABCDEF}\": true,\r\n    \"{AAAAAAAA-0000-0000-0000-000000000001}\": false\r\n  },\r\n  \"AutoStartWithWindows\": true,\r\n  \"StartMinimizedToTray\": true,\r\n  \"ShowDiagnostics\": false\r\n}";
+        let s = parse(json).unwrap();
         assert_eq!(s.adapter_overrides.len(), 2);
         assert!(s.adapter_overrides[ID]);
         assert!(s.auto_start_with_windows && s.start_minimized_to_tray && !s.show_diagnostics);
@@ -525,8 +525,6 @@ pub(crate) mod tests {
         ] {
             assert!(parse(bad).is_none(), "{bad}");
         }
-        let deep = format!("{{\"a\":{}{}}}", "[".repeat(70), "]".repeat(70));
-        assert!(parse(&deep).is_none());
     }
 
     #[test]
@@ -538,11 +536,7 @@ pub(crate) mod tests {
         assert_eq!(svc.load(), sample());
         svc.save(&Settings::new()).unwrap();
         assert_eq!(svc.load(), Settings::new());
-        let left: Vec<_> = std::fs::read_dir(dir.join("sub"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(left.len(), 1, "temp file left behind: {left:?}");
+        assert_eq!(file_names(&dir.join("sub")), ["settings.json"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

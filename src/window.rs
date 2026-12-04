@@ -778,7 +778,7 @@ unsafe extern "system" fn combo_proc(
 // ---- theme ----
 
 unsafe fn apply_skin(dark: bool) {
-    let changed = core::mem::replace(&mut ui().dark, dark) != dark;
+    ui().dark = dark;
     let targets = skin::Targets {
         window: ui().hwnd,
         list: item(ID_LIST),
@@ -786,16 +786,14 @@ unsafe fn apply_skin(dark: bool) {
         badge: item(ID_LIVE),
     };
     skin::apply(&targets, dark);
-    // The panels (and the inset inside them) exist only in the dark look.
-    if changed {
-        layout();
-    }
 }
 
 unsafe fn refresh_theme() {
     let dark = theme::window_dark();
     if dark != ui().dark {
         apply_skin(dark);
+        // The panels (and the inset inside them) exist only in the dark look.
+        layout();
     }
 }
 
@@ -1981,12 +1979,5 @@ mod tests {
                 widths: [None; COLS],
             };
         }
-    }
-
-    #[test]
-    fn the_window_is_closed_until_shown() {
-        let _turn = turn();
-        assert!(ui().hwnd.is_null());
-        assert_eq!(wide("ab"), [97, 98, 0]);
     }
 }

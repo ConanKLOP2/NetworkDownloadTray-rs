@@ -499,15 +499,8 @@ mod tests {
 
     #[test]
     fn applying_settings_swaps_overrides_and_drops_the_baseline() {
-        let mut s = State::new();
+        let mut s = with_baseline();
         let g = [7u8; 16];
-        s.tracker.begin(0.0);
-        s.tracker.add(g, 0);
-        s.tracker.finish();
-        s.tracker.begin(1.0);
-        s.tracker.add(g, 1_000_000);
-        assert!(!s.tracker.finish().measuring());
-
         let mut settings = Settings::new();
         settings
             .adapter_overrides
@@ -525,11 +518,13 @@ mod tests {
         let mut s = State::new();
         s.started = true;
         let g = [7u8; 16];
+        let mut measuring = true;
         for (t, o) in [(0.0, 0), (1.0, 1_000_000)] {
             s.tracker.begin(t);
             s.tracker.add(g, o);
-            s.tracker.finish();
+            measuring = s.tracker.finish().measuring();
         }
+        assert!(!measuring);
         s
     }
 

@@ -287,16 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn type_and_status_names() {
-        assert_eq!(type_name(71), "Wireless80211");
-        assert_eq!(type_name(117), "GigabitEthernet");
-        assert_eq!(type_name(9999), "Unknown");
-        assert_eq!(status_name(1), "Up");
-        assert_eq!(status_name(2), "Down");
-        assert_eq!(status_name(42), "Unknown");
-    }
-
-    #[test]
     fn row_cells_follow_the_column_order() {
         let mut e = entry("Wi-Fi", 1_500, true);
         e.mode = Mode::Include;
@@ -430,6 +420,7 @@ mod tests {
             (244, "Wwanpp"),
             (245, "Wwanpp2"),
             (0, "Unknown"),
+            (9999, "Unknown"),
         ] {
             assert_eq!(type_name(t), name, "{t}");
         }
@@ -441,6 +432,7 @@ mod tests {
             (5, "Dormant"),
             (6, "NotPresent"),
             (7, "LowerLayerDown"),
+            (42, "Unknown"),
         ] {
             assert_eq!(status_name(s), name, "{s}");
         }
