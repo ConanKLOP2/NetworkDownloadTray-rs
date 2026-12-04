@@ -129,7 +129,7 @@ impl WindowsStartup<RegistryStartupStore> {
 }
 
 impl<S: StartupStore> WindowsStartup<S> {
-    pub fn with(store: S, exe: Option<PathBuf>, exists: fn(&Path) -> bool) -> Self {
+    fn with(store: S, exe: Option<PathBuf>, exists: fn(&Path) -> bool) -> Self {
         WindowsStartup { store, exe, exists }
     }
 

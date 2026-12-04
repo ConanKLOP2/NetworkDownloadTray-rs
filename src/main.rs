@@ -64,12 +64,10 @@ mod layout;
 mod model;
 mod provider;
 mod render;
-#[allow(dead_code)] // setters and the registry store are consumed by the settings window
 mod settings;
 #[cfg(test)]
 mod sha256;
 mod skin;
-#[allow(dead_code)] // consumed by the settings window
 mod startup;
 mod theme;
 mod tracker;
@@ -276,7 +274,7 @@ fn main() {
             return;
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Second launch: ask the running instance to show its window instead of exiting silently.
+            // Second launch: ask the running instance to show its window.
             // The first instance may still be between CreateMutexW and CreateWindowExW.
             let mut other = FindWindowW(w!("NdtRustTrayWnd").as_ptr(), null());
             for _ in 0..40 {

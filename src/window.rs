@@ -137,7 +137,7 @@ static mut SESSION: Session = Session {
 };
 
 fn ui() -> &'static mut Ui {
-    // UI thread only; callers use the result within one statement.
+    // UI thread only; never hold the reference across a call that can re-enter a window procedure.
     unsafe { &mut *std::ptr::addr_of_mut!(UI) }
 }
 

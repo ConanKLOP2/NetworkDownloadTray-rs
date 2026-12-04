@@ -50,12 +50,12 @@ pub unsafe fn fill(dc: HDC, rc: &RECT, colour: COLORREF) {
     FillRect(dc, rc, GetStockObject(DC_BRUSH) as HBRUSH);
 }
 
-pub unsafe fn frame(dc: HDC, rc: &RECT, colour: COLORREF) {
+unsafe fn frame(dc: HDC, rc: &RECT, colour: COLORREF) {
     SetDCBrushColor(dc, colour);
     FrameRect(dc, rc, GetStockObject(DC_BRUSH) as HBRUSH);
 }
 
-pub unsafe fn rounded(dc: HDC, rc: &RECT, radius: i32, face: COLORREF, line: COLORREF) {
+unsafe fn rounded(dc: HDC, rc: &RECT, radius: i32, face: COLORREF, line: COLORREF) {
     let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
     let pen = SelectObject(dc, GetStockObject(DC_PEN));
     SetDCBrushColor(dc, face);

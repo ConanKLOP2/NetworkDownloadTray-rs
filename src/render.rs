@@ -293,7 +293,7 @@ fn put_number(tip: &mut [u16; 128], n: &mut usize, mut v: u64) {
     put(tip, n, &d[k..]);
 }
 
-// Fixed-buffer formatting of "Download: N Mbps" + the source line into the szTip wide buffer.
+/// Fills szTip without allocating: the "Download: ..." line plus the source line.
 pub fn write_tip(
     tip: &mut [u16; 128],
     measuring: bool,

@@ -13,7 +13,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:dwmapi.dll");
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:uxtheme.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
-        // The unit-test build of the binary has no WTS call left to delay.
+        // The unit-test build may import nothing from the delay-loaded DLLs (LNK4199).
         println!("cargo:rustc-link-arg-bins=/IGNORE:4199");
         // Hybrid CRT: vcruntime is linked statically (crt-static), UCRT stays the one shipped with Windows.
         println!("cargo:rustc-link-arg-bins=/NODEFAULTLIB:libucrt.lib");

@@ -1,8 +1,8 @@
 use crate::adapters::{decide, Native, Overrides, STATUS_UP};
 use crate::tracker::Tracker;
 
-pub const FULL_READ_INTERVAL_MS: u64 = 5_000;
-pub const HOT_LIMIT: usize = 8;
+const FULL_READ_INTERVAL_MS: u64 = 5_000;
+const HOT_LIMIT: usize = 8;
 const DESC_MAX: usize = 128;
 
 struct Hot {
@@ -22,6 +22,7 @@ pub struct Provider<N: Native> {
     dirty: bool,
     last_full_ms: u64,
     seen_generation: u32,
+    #[cfg(test)]
     pub last_read_full: bool,
     desc: [u16; DESC_MAX],
     desc_len: usize,
@@ -37,6 +38,7 @@ impl<N: Native> Provider<N> {
             dirty: true,
             last_full_ms: 0,
             seen_generation: 0,
+            #[cfg(test)]
             last_read_full: true,
             desc: [0; DESC_MAX],
             desc_len: 0,
@@ -58,14 +60,19 @@ impl<N: Native> Provider<N> {
     /// False when the native read failed; nothing was added then.
     pub fn read(&mut self, now_ms: u64, overrides: &Overrides, tracker: &mut Tracker) -> bool {
         if self.can_fast(now_ms) && self.read_fast(tracker) {
-            self.last_read_full = false;
+            #[cfg(test)]
+            {
+                self.last_read_full = false;
+            }
             return true;
         }
-        self.last_read_full = true;
+        #[cfg(test)]
+        {
+            self.last_read_full = true;
+        }
         self.read_full(now_ms, overrides, tracker)
     }
 
-    // `<`: the read at exactly the interval is already a full one.
     fn can_fast(&self, now_ms: u64) -> bool {
         self.fast_ok
             && !self.dirty

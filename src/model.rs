@@ -58,7 +58,7 @@ impl Filter {
         }
     }
 
-    pub fn matches(self, included: bool) -> bool {
+    fn matches(self, included: bool) -> bool {
         match self {
             Filter::All => true,
             Filter::Included => included,
@@ -84,7 +84,7 @@ impl Sort {
 }
 
 /// `1234567` -> `1,234,567` (like .NET `N0` in the invariant/en-US culture).
-pub fn format_bytes(n: u64) -> String {
+fn format_bytes(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
@@ -97,7 +97,7 @@ pub fn format_bytes(n: u64) -> String {
 }
 
 /// `NetworkInterfaceType` names for the IANA ifType values .NET reports.
-pub fn type_name(t: u32) -> String {
+fn type_name(t: u32) -> String {
     match t {
         1 => "Other".into(),
         6 => "Ethernet".into(),
@@ -121,7 +121,7 @@ pub fn type_name(t: u32) -> String {
     }
 }
 
-pub fn status_name(s: i32) -> &'static str {
+fn status_name(s: i32) -> &'static str {
     match s {
         1 => "Up",
         2 => "Down",

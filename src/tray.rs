@@ -119,7 +119,7 @@ impl State {
 
     /// Drops the baseline and forces a full native read. Sampling is synchronous on the UI thread,
     /// so there is no in-flight reading to discard: the next tick is the one "measuring" tick.
-    pub fn reset_measurements(&mut self) {
+    fn reset_measurements(&mut self) {
         self.tracker.reset();
         self.provider.invalidate();
     }
@@ -153,7 +153,7 @@ impl State {
         self.started && !self.paused()
     }
 
-    /// Suspend only resets; the timer is never stopped (see AGENTS.md of the .NET app).
+    /// Suspend only resets; never stop the timer, as the wake notification is not guaranteed.
     pub fn suspend(&mut self) {
         self.reset_measurements();
     }
@@ -184,14 +184,14 @@ unsafe fn nid_for(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 /// The shell calls, behind a trait so tests can simulate a flaky or duplicate-rejecting shell.
-pub trait Shell {
+trait Shell {
     fn add(&self, n: &NOTIFYICONDATAW) -> bool;
     fn modify(&self, n: &NOTIFYICONDATAW) -> bool;
     /// Opts in to `NOTIFYICON_VERSION_4` callbacks; needed again after every add.
     fn set_version(&self, n: &NOTIFYICONDATAW) -> bool;
 }
 
-pub struct SystemShell;
+struct SystemShell;
 
 impl Shell for SystemShell {
     fn add(&self, n: &NOTIFYICONDATAW) -> bool {

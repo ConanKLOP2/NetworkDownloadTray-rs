@@ -1,5 +1,4 @@
-//! Taskbar and app themes. Read only; read at startup and on theme notifications, never on the sampling
-//! tick.
+//! Taskbar and app themes. Read only, and never on the sampling tick.
 use core::mem::{size_of, zeroed};
 use core::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;

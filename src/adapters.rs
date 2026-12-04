@@ -64,31 +64,6 @@ pub struct Row<'a> {
     pub in_octets: u64,
 }
 
-/// Owned record, keyed like `NetworkInterface.Id` in the .NET app.
-#[allow(dead_code)] // consumed by the diagnostics window
-pub struct Adapter {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub typ: u32,
-    pub status: i32,
-    pub in_octets: u64,
-}
-
-impl Row<'_> {
-    #[allow(dead_code)] // consumed by the diagnostics window
-    pub fn to_adapter(&self) -> Adapter {
-        Adapter {
-            id: guid_string(&self.guid),
-            name: String::from_utf16_lossy(self.name),
-            description: String::from_utf16_lossy(self.desc),
-            typ: self.typ,
-            status: self.status,
-            in_octets: self.in_octets,
-        }
-    }
-}
-
 /// `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` (uppercase, braces) from the GUID's in-memory layout.
 pub fn guid_string(g: &[u8; 16]) -> String {
     let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
@@ -247,7 +222,7 @@ fn is_virtual(name: &[u16], desc: &[u16]) -> bool {
 }
 
 /// Port of the .NET `AdapterFilter.GetExclusionReason`; empty string means included.
-pub fn filter_reason(
+fn filter_reason(
     name: &[u16],
     desc: &[u16],
     typ: u32,
@@ -274,7 +249,7 @@ pub fn filter_reason(
 }
 
 /// Parses `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` (braces optional, any case) into the native GUID layout.
-pub fn parse_guid(s: &str) -> Option<[u8; 16]> {
+fn parse_guid(s: &str) -> Option<[u8; 16]> {
     let s = s
         .strip_prefix('{')
         .map_or(s, |t| t.strip_suffix('}').unwrap_or(t));
@@ -297,8 +272,7 @@ pub fn parse_guid(s: &str) -> Option<[u8; 16]> {
     Some(v)
 }
 
-/// User include/exclude choices keyed by adapter GUID. Keys match exactly like the .NET app (canonical `{UPPER}` string), so the window and the file always agree.
-#[derive(Default)]
+/// User include/exclude choices keyed by adapter GUID.
 pub struct Overrides(Vec<([u8; 16], bool)>);
 
 impl Overrides {
@@ -306,7 +280,8 @@ impl Overrides {
         Overrides(Vec::new())
     }
 
-    /// Keys that are not the canonical GUID string cannot match any adapter and are dropped.
+    /// Keys other than the canonical `{UPPER}` GUID string are dropped: the .NET app matches them exactly,
+    /// so the window and the file always agree.
     pub fn from_settings(map: &std::collections::BTreeMap<String, bool>) -> Self {
         Overrides(
             map.iter()
@@ -332,7 +307,6 @@ pub enum Mode {
 }
 
 impl Mode {
-    #[allow(dead_code)] // consumed by the diagnostics window
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Automatic => "Automatic",
