@@ -36,6 +36,7 @@ cargo build --release --locked
 - A newer push cancels the older run of a PR; runs on `master` are never cancelled.
 - After a PR shows MERGED: delete its local and remote branch, remove its worktree and build directory, and update local `master` with `git merge --ff-only origin/master`.
 - When a decision is the user's: state the situation, 2-4 options with pros and cons, one recommendation, and what happens next.
+- Log each non-obvious decision (what, why, how to reverse) in `docs/DECISIONS.md`, newest last, ids `D<n>`, one heading format, in the PR that makes it. If two branches take the same id, the later one renumbers to the next free id. Record the user's answer there too.
 
 ### Tests and safety
 - Tests never touch real machine state: the real Run value, `%AppData%` settings or `%LocalAppData%` logs. Use temp dirs and fakes. Some tests write a temporary key under `HKCU\Software\NetworkDownloadTray.Tests` and read the real Run value; they must clean up after themselves.
