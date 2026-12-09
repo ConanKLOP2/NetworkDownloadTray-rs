@@ -21,7 +21,6 @@ cargo build --release --locked
    - Hiện có: `controls_stay_visible_and_apart_at_every_size` quét rộng 600–2560, cao 410–1440, DPI 96/120/144/168/192.
 3. **Kiểm bằng hình học;** có control trong cây giao diện chưa có nghĩa là nhìn thấy được.
    - Hiện có: test quét ở trên và `fixed_texts_fit_their_controls` (chữ cố định đo bằng font thật).
-   - Ngoại lệ đã biết: ở 175% và bề rộng tối thiểu, dòng hướng dẫn cao hơn ô 1 px.
    - Chưa có: tiêu đề cột, cột nằm trong vùng nhìn thấy khi cửa sổ hẹp, mô tả adapter, đường dẫn exe.
 4. **Dữ liệu thử phải có trường hợp xấu:** tên và mô tả rất dài, Unicode, hàng trăm adapter, số lớn, mọi ngôn ngữ giao diện (hiện chỉ có tiếng Anh).
    - Hiện có: số lớn trong test đo chữ; mô tả dài trong tooltip khay.

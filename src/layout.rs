@@ -127,7 +127,8 @@ pub fn plan(cw: i32, ch: i32, dpi: i32, panels: bool) -> Plan {
     let count = area(m, top, filter.x - gap - d(8) - m, d(28));
     let hint_h = pick(40, 0);
     let list = area(m, top + d(34), w, bottom - top - d(34) - hint_h);
-    let hint = (!compact).then(|| area(m, bottom - d(34), w, d(34)));
+    // Two lines of text at 175% are 60 px; 34 logical px was 59.
+    let hint = (!compact).then(|| area(m, bottom - d(36), w, d(36)));
     Plan {
         compact,
         title,
@@ -323,7 +324,7 @@ mod tests {
             ("refresh", Some([730, 230, 120, 28])),
             ("copy", Some([856, 230, 120, 28])),
             ("list", Some([24, 264, 952, 250])),
-            ("hint", Some([24, 520, 952, 34])),
+            ("hint", Some([24, 518, 952, 36])),
             ("check_panel", Some([24, 558, 952, 66])),
             ("check 0", Some([34, 566, 190, 26])),
             ("check 1", Some([232, 566, 220, 26])),
