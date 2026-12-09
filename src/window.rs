@@ -1712,10 +1712,7 @@ mod tests {
 
                         let mut block = |what: &str, text: &str, a: Area| {
                             let (w, h) = measure(font, text, DT_NOPREFIX, Some(a.w));
-                            // Known: at 175% and the minimum width the two lines of the hint are
-                            // one pixel taller than its box.
-                            let slack = i32::from(what == "hint" && dpi == 168);
-                            if w > a.w || h > a.h + slack {
+                            if w > a.w || h > a.h {
                                 cut.push(format!(
                                     "{cw}x{ch}@{dpi} panels={panels} {what} {text:?}: {w}x{h} > {}x{}",
                                     a.w, a.h
