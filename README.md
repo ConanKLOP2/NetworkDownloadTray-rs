@@ -4,15 +4,15 @@ Bản viết lại bằng Rust (`windows-sys`, không runtime) của `NetworkDow
 dưới dạng chữ số pixel trong khay hệ thống, lấy mẫu mỗi giây. Chỉ chạy trên Windows.
 
 ## Tính năng
-- Icon khay (`Shell_NotifyIconW`) hiện tối đa 4 ký tự, kẹp ở 9999; `...` là đang đo, `-` là không có adapter. Tooltip và cửa sổ hiện giá trị đầy đủ; dòng thứ hai của tooltip là tên adapter được tính (hoặc `N included adapters`, `No included adapter`, `Network statistics unavailable`), cắt cho vừa 127 đơn vị UTF-16.
+- Icon khay (`Shell_NotifyIconW`) hiện tối đa 4 ký tự, kẹp ở 9999; `...` là đang đo, `-` là không có adapter. Tooltip và cửa sổ hiện giá trị đầy đủ; dòng thứ hai của tooltip là mô tả (Description) của adapter được tính (hoặc `N included adapters`, `No included adapter`, `Network statistics unavailable`), cắt cho vừa 127 đơn vị UTF-16.
 - Màu chữ số theo theme của taskbar: vàng `#FFD237` trên nền tối (mặc định), hổ phách đậm `#7A5200` khi `HKCU\...\Themes\Personalize\SystemUsesLightTheme` là DWORD 1 (chỉ đọc). Đọc lại khi có `WM_SETTINGCHANGE`, `WM_THEMECHANGED`, `TaskbarCreated`, không đọc trong tick 1 s; đổi theme thì dựng lại icon ngay, kể cả khi đang tạm dừng lấy mẫu. Chưa xử lý riêng High Contrast.
-- Cửa sổ chẩn đoán (Win32 thuần): badge LIVE/NO ADAPTER/OFFLINE/STARTING, tốc độ lớn, danh sách adapter 9 cột (thứ tự hiển thị: Included, Name, Mode, Type, Status, Description, Reason, Received bytes, Adapter ID), lọc All/Included/Excluded, sắp xếp theo cột (có mũi tên trên header), Refresh, Copy selected. Badge, tốc độ, dòng tên adapter và số adapter được tính đổi ngay trong tick; khi không có adapter được tính, cửa sổ ghi cách Include lại (đang lọc Included thì danh sách trống, nên hướng dẫn là chọn All adapters trước).
+- Cửa sổ chẩn đoán (Win32 thuần): badge LIVE/NO ADAPTER/OFFLINE/STARTING, tốc độ lớn, danh sách adapter 9 cột (thứ tự hiển thị: Included, Name, Mode, Type, Status, Description, Reason, Received bytes, Adapter ID), lọc All/Included/Excluded, sắp xếp theo cột (có mũi tên trên header), Refresh, Copy selected. Badge, tốc độ, dòng mô tả adapter và số adapter được tính đổi ngay trong tick; khi không có adapter được tính, cửa sổ ghi cách Include lại (đang lọc Included thì danh sách trống, nên hướng dẫn là chọn All adapters trước).
 - Cột Name, Description, Reason giãn để lấp bề rộng danh sách. Cột bạn tự kéo giữ độ rộng đó (quy đổi theo DPI); Ctrl + dấu cộng trên bàn phím số tự co mọi cột theo nội dung và các độ rộng đó cũng được giữ. Bộ lọc, cột sắp xếp và độ rộng đã kéo được giữ khi ẩn rồi mở lại cửa sổ trong cùng một lần chạy (không ghi vào `settings.json`).
 - Kích thước mở đầu tính theo DPI của cửa sổ và nằm trong vùng làm việc (không bị taskbar che). Màn hình thấp (ví dụ 1080p ở 175–200%) thì bố cục thu gọn (ẩn phụ đề, chú thích; khối tốc độ nhỏ lại) để danh sách không co mất.
-- Theme cửa sổ theo Windows (`AppsUseLightTheme`, chỉ đọc): chế độ tối dùng bảng màu gần app .NET, đổi theme thì cập nhật ngay; chế độ sáng và High Contrast dùng giao diện gốc với màu hệ thống. Ở chế độ tối, menu chuột phải, menu khay và hộp thoại lỗi cũng tối; viền 1 px của danh sách lọc đang xổ do Windows vẽ. Windows không có API chính thức cho menu tối nên app gọi hai hàm không công bố của `uxtheme.dll` (ordinal 135, 136), chỉ trên build 18362 (Windows 10 1903) trở lên và chỉ khi đang ở chế độ tối; bản Windows nào không có thì menu giữ màu sáng.
-- Bàn phím: mở cửa sổ thì focus ở danh sách; Alt+Tab đi rồi về giữ nguyên control đang focus. Phím tắt: Alt+F (bộ lọc), Alt+R (Refresh), Alt+C (Copy selected), Alt+A (danh sách), Alt+W (Start with Windows), Alt+M (Start minimized), Alt+D (diagnostics), Alt+T (Minimize to Tray), Alt+X (Exit). Bộ lọc và danh sách có tên cho trình đọc màn hình; làm mới danh sách không đọc lại dòng đang chọn.
+- Theme cửa sổ theo Windows (`AppsUseLightTheme`, chỉ đọc): chế độ tối dùng bảng màu gần app .NET, đổi theme thì cập nhật ngay; chế độ sáng và High Contrast dùng giao diện gốc với màu hệ thống. Ở chế độ tối, menu chuột phải, menu khay và hộp thoại lỗi cũng tối; viền 1 px của danh sách lọc đang xổ do Windows vẽ. Windows không có API chính thức cho menu tối nên app gọi hai hàm không công bố của `uxtheme.dll` (ordinal 135, 136), chỉ trên build 18362 (Windows 10 1903) trở lên, khi ở chế độ tối và thêm một lần để trả menu về sáng nếu trước đó đã dùng chế độ tối; bản Windows nào không có thì menu giữ màu sáng.
+- Bàn phím: mở cửa sổ thì focus ở danh sách (khi tắt diagnostics thì ở ô "Start with Windows"); Alt+Tab đi rồi về giữ nguyên control đang focus. Phím tắt: Alt+F (bộ lọc), Alt+R (Refresh), Alt+C (Copy selected), Alt+A (danh sách), Alt+W (Start with Windows), Alt+M (Start minimized), Alt+D (diagnostics), Alt+T (Minimize to Tray), Alt+X (Exit). Bộ lọc và danh sách có tên cho trình đọc màn hình; làm mới danh sách không đọc lại dòng đang chọn.
 - Chuột phải trên một dòng (hoặc Shift+F10 / phím Menu, menu mở tại dòng đang chọn): Include / Exclude / Automatic. Lựa chọn lưu vào `settings.json` và có hiệu lực ngay (một tick "Measuring", không có đỉnh giả).
-- Menu khay: Open (mặc định) và Exit; nhấp đúp hoặc Enter/Space trên icon (bàn phím) mở cửa sổ. Menu hiện tại vị trí neo do shell cung cấp (`NOTIFYICON_VERSION_4`), nên mở bằng bàn phím thì menu nằm cạnh icon chứ không theo con trỏ chuột. Nút X và Esc ẩn cửa sổ về khay (cửa sổ bị hủy hẳn để trả bộ nhớ); nếu danh sách lọc đang xổ thì Esc đóng nó trước. Chạy lần hai thì mở cửa sổ của instance đang chạy.
+- Menu khay: Open (mặc định) và Exit; nhấp đúp hoặc Enter/Space trên icon (bàn phím) mở cửa sổ. Menu hiện tại vị trí neo do shell cung cấp (`NOTIFYICON_VERSION_4`), nên mở bằng bàn phím thì menu nằm cạnh icon chứ không theo con trỏ chuột. Nút X và Esc ẩn cửa sổ về khay (cửa sổ bị hủy hẳn để trả bộ nhớ; nếu icon khay chưa đăng ký được thì cửa sổ vẫn mở và hiện thông báo "Tray is unavailable"); nếu danh sách lọc đang xổ thì Esc đóng nó trước. Chạy lần hai thì mở cửa sổ của instance đang chạy.
 - Khóa/ngắt phiên thì dừng lấy mẫu; mở khóa thì chạy lại và đo lại từ đầu. Ngủ/dậy chỉ đặt lại mốc đo, không dừng timer.
 - Ngay khi khởi động app lấy mẫu đầu tiên rồi mới mở cửa sổ, nên cửa sổ hiện "Measuring..." thay vì "OFFLINE" khi chưa đo.
 - Lỗi (settings hỏng hoặc không đọc/ghi được, khay từ chối icon, đọc thống kê mạng, tự khởi động) được ghi vào `%LocalAppData%\NetworkDownloadTray\app.log` (dòng có nhãn `[rust]`, dùng chung file với app .NET; mỗi loại lỗi tối đa một dòng mỗi 5 s; quá 256 KB thì đổi thành `app.log.previous`). Dòng trạng thái cuối cửa sổ báo khay đã sẵn sàng hay còn đang chờ (cập nhật theo tick khi trạng thái đổi) và báo khi settings hỏng hoặc không đọc được.
@@ -29,16 +29,16 @@ dưới dạng chữ số pixel trong khay hệ thống, lấy mẫu mỗi giây
 
 ## Cách đọc số liệu
 - `GetIfTable2` (offset `MIB_IF_ROW2` cố định) rồi lọc adapter như `AdapterFilter` của .NET: phải Up, loại interface Ethernet/Wi-Fi, bỏ adapter ảo/filter theo từ khóa, trừ khi người dùng ép Include/Exclude.
-- Đường nhanh: chỉ hỏi các adapter được tính bằng `GetIfEntry2` (theo Luid, kiểm lại GUID), đọc cả bảng mỗi 5 s, khi có thay đổi interface IP (`NotifyIpInterfaceChange`, callback chỉ tăng một biến atomic), khi đổi override/đặt lại mốc, khi có bất thường (lỗi, không còn Up, bộ đếm đi lùi, lệch GUID) hoặc khi có hơn 8 adapter được tính.
+- Đường nhanh: chỉ hỏi các adapter được tính bằng `GetIfEntry2` (theo Luid, kiểm lại GUID), đọc cả bảng mỗi 5 s, khi có thay đổi interface IP (`NotifyIpInterfaceChange`, callback chỉ tăng một biến atomic), khi đổi override/đặt lại mốc, khi có bất thường (lỗi, không còn Up, bộ đếm đi lùi, lệch GUID) hoặc khi số adapter được tính không nằm trong khoảng 1 đến 8 (0 hoặc hơn 8 thì mỗi tick đọc cả bảng).
 - Mỗi tick ở đường nhanh không cấp phát heap (có test đếm cấp phát).
 
 ## Build và test
 ```powershell
 $env:RUSTUP_TOOLCHAIN = 'stable'   # cần khi rustup chưa đặt toolchain mặc định
 cargo fmt --check
-cargo clippy --release --all-targets -- -D warnings
-cargo test
-cargo build --release
+cargo clippy --release --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
 ```
 Profile release: `opt-level = "z"`, LTO, `panic = "abort"`, `strip`. Kết quả một file, không cần cài Visual C++ Redistributable (~284 KB; chỉ dùng UCRT có sẵn trong Windows 10/11).
 
