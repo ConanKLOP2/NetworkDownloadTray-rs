@@ -9,9 +9,10 @@ fn main() {
         // its own static import of SspiCli ignores that flag; main() restricts the search before the first call.
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:wtsapi32.dll");
-        // Only the diagnostics window themes itself; loading these late keeps them under the same rule.
+        // Only the diagnostics window and dark menus need these (comctl32 included); loading them late keeps them under the same rule.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:dwmapi.dll");
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:uxtheme.dll");
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:comctl32.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
         // The unit-test build may import nothing from the delay-loaded DLLs (LNK4199).
         println!("cargo:rustc-link-arg-bins=/IGNORE:4199");

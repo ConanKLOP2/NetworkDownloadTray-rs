@@ -403,6 +403,8 @@ fn main() {
         let open = opens_window_at_start(&(*sp).settings);
         if open {
             window::show();
+        } else {
+            window::trim_working_set();
         }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
