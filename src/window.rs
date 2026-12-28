@@ -17,6 +17,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -217,6 +218,12 @@ pub unsafe fn destroy() {
     if !h.is_null() {
         DestroyWindow(h);
     }
+}
+
+/// One-shot trim of the working set (never from the 1 s tick). Pages the tick needs fault back in.
+pub unsafe fn trim_working_set() {
+    // The pseudo-handle is always valid and no pointers are passed; a failure is harmless.
+    SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
 }
 
 /// Lets Tab, Esc and the Alt mnemonics work between the child controls. Returns true when the message was consumed.
@@ -1236,6 +1243,7 @@ unsafe fn copy_selected() {
 unsafe fn hide_to_tray() {
     if state().registered {
         destroy();
+        trim_working_set();
     } else {
         msgbox(
             "Tray is unavailable. The window will stay open so you can control the app.",
